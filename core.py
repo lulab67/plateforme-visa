@@ -26,7 +26,6 @@
 #   16. Portail entreprises : envois, transfert, refus, état miroir
 # ============================================================================
 
-import sqlite3          # Base de données locale, fournie avec Python.
 import json             # Les listes (attendus, contrôles...) sont stockées en JSON.
 import io               # Manipulation de fichiers en mémoire (exports Excel).
 import os               # Chemins (conversion PDF, anciens fichiers sur disque).
@@ -53,13 +52,12 @@ from openpyxl.styles.differential import DifferentialStyle           # (mise en 
 
 import calendrier       # Jours ouvrés d'Alsace-Moselle.
 import stockage         # Où vit le contenu des fichiers déposés.
+import donnees          # Données dans MongoDB (tables migrées une à une depuis SQLite).
 
 # ============================================================================
 #  1. CONSTANTES MÉTIER
 # ============================================================================
 
-# Nom du fichier de base de données, créé à côté de l'application.
-DB_PATH = "visa.db"
 
 # Les six avis possibles sur un document, dans l'ordre d'affichage.
 AVIS = ["VSO", "VAO", "VAOB", "REF", "MQ", "SO"]
@@ -145,213 +143,27 @@ def lignes_adresse(texte):
 
 
 # ============================================================================
-#  2. CONNEXION ET INITIALISATION DE LA BASE
+#  2. INITIALISATION DE LA BASE (MongoDB, voir donnees.py)
 # ============================================================================
 
-def conn():
-    """Ouvre une connexion à la base SQLite.
-    row_factory = Row permet d'accéder aux colonnes par leur nom."""
-    connexion = sqlite3.connect(DB_PATH)
-    connexion.row_factory = sqlite3.Row
-    return connexion
-
-
 def init_db():
-    """Crée les tables si elles n'existent pas, puis applique les migrations
-    (ajout de colonnes sur les bases plus anciennes). À appeler au démarrage."""
-    connexion = conn()
-    curseur = connexion.cursor()
-
-    # --- Création des tables principales (si absentes) ---
-    curseur.executescript("""
-    CREATE TABLE IF NOT EXISTS chefs(
-      code TEXT PRIMARY KEY,          -- ex. "CM" (généré depuis les initiales)
-      nom  TEXT);                     -- ex. "Christian Mahler"
-
-    CREATE TABLE IF NOT EXISTS projets(
-      code TEXT PRIMARY KEY,          -- ex. "MEINAU-01"
-      nom TEXT, chef TEXT,            -- nom = désignation ; chef = code du chef de projet
-      moa TEXT, operation TEXT, adresse TEXT);  -- adresse = adresse du MOA (2 lignes)
-
-    CREATE TABLE IF NOT EXISTS lots(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      projet TEXT,                    -- code du projet parent
-      lot TEXT, entreprise TEXT,      -- libellé complet du lot et titulaire
-      contact_civ TEXT, contact_nom TEXT, contact_email TEXT, contact_adr TEXT,
-      visa_no TEXT, indice TEXT,      -- n° de bordereau et indice de révision
-      freq_jours INTEGER DEFAULT 14); -- fréquence de relance en jours
-
-    CREATE TABLE IF NOT EXISTS positions(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      projet TEXT, lot_id INTEGER, ordre INTEGER,
-      pos TEXT, des TEXT,             -- référence CCTP (peut être vide) + désignation
-      ptype TEXT, famille TEXT,       -- type de document + nom de la trame
-      marque TEXT, typeprop TEXT,     -- proposition de l'ENTREPRISE
-      avis TEXT, etat TEXT, pct INTEGER,  -- etat / pct : anciennes colonnes, plus utilisées
-      relance INTEGER,                -- 1 = inclure dans la prochaine relance
-      datevisa TEXT, intitule TEXT, rem TEXT,
-      attendus TEXT,                  -- liste JSON des pièces attendues
-      export INTEGER DEFAULT 1);      -- 1 = inclure dans le bordereau exporté
-
-    CREATE TABLE IF NOT EXISTS relances(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      projet TEXT, lot_id INTEGER, date TEXT,
-      niveau INTEGER, nb_positions INTEGER,
-      positions TEXT);                -- liste JSON des références relancées
-
-    CREATE TABLE IF NOT EXISTS fichiers(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      position_id INTEGER,            -- position à laquelle le PDF est rattaché
-      attendu TEXT,                   -- liste JSON des attendus couverts (ou NULL)
-      nom TEXT, chemin TEXT,          -- nom du fichier (+ chemin disque des anciens dépôts)
-      version INTEGER, courant INTEGER DEFAULT 1,
-      date_upload TEXT, taille INTEGER);
-
-    CREATE TABLE IF NOT EXISTS rappels_sb(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      projet TEXT, lot_id INTEGER, position_id INTEGER,
-      date_depot TEXT,                -- date du dépôt qui a ouvert le rappel
-      echeance TEXT,                  -- "à viser avant le"
-      fichiers TEXT,                  -- liste JSON des fichiers déposés
-      cloture INTEGER DEFAULT 0,      -- 1 = visé (clôture manuelle)
-      date_cloture TEXT);
-
-    CREATE TABLE IF NOT EXISTS teams(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      nom TEXT UNIQUE);               -- ex. "Team Fluides Est"
-
-    CREATE TABLE IF NOT EXISTS bordereaux(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      projet TEXT, lot_id INTEGER,
-      numero INTEGER,                 -- n° du bordereau dans le lot (VISA N°01, 02...)
-      date TEXT,                      -- date d'émission
-      contenu TEXT);                  -- photo JSON : projet, lot, signataire, positions
-
-    -- ---- Portail entreprises (itération 1c) ----
-    CREATE TABLE IF NOT EXISTS entreprises(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      nom TEXT UNIQUE,                -- ex. "Thermi Est" (recopié dans lots.entreprise)
-      adresse TEXT,                   -- 2 lignes (recopiée dans lots.contact_adr)
-      identifiant TEXT,               -- identifiant du compte portail (un par entreprise)
-      mdp_hache TEXT,                 -- mot de passe haché (bcrypt) ; jamais en clair
-      actif INTEGER DEFAULT 1);       -- 0 = compte portail désactivé
-
-    CREATE TABLE IF NOT EXISTS contacts_entreprise(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      entreprise_id INTEGER,
-      nom TEXT, email TEXT,           -- chargé d'affaires (renseigné par l'entreprise)
-      actif INTEGER DEFAULT 1);       -- 0 = retiré (gardé pour l'historique des envois)
-
-    CREATE TABLE IF NOT EXISTS depots(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      entreprise_id INTEGER, projet TEXT, lot_id INTEGER,
-      contact_id INTEGER,             -- chargé d'affaires choisi à l'envoi
-      contact_nom TEXT, contact_email TEXT,  -- recopiés : restent justes si le contact change
-      date_envoi TEXT);               -- point de départ du rappel de visa SB
-
-    CREATE TABLE IF NOT EXISTS connexions_echouees(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      identifiant TEXT,               -- identifiant saisi sur le portail (minuscules)
-      date TEXT);                     -- date et heure de l'échec (ISO)
-
-    CREATE TABLE IF NOT EXISTS depot_lignes(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      depot_id INTEGER, position_id INTEGER,
-      pieces TEXT,                    -- liste JSON des pièces attendues déclarées
-      commentaire TEXT,               -- commentaire de l'entreprise
-      statut TEXT DEFAULT 'transmis', -- transmis | transfere | refuse
-      date_traitement TEXT,           -- date du transfert ou du refus
-      traite_par TEXT,                -- chef de projet qui a traité la ligne
-      motif_refus TEXT,
-      libre_type TEXT DEFAULT '',     -- soumission libre : cctp | plan ('' = ligne d'une position)
-      libre_pos TEXT DEFAULT '',      -- soumission libre : référence saisie par l'entreprise
-      libre_des TEXT DEFAULT '');     -- soumission libre : désignation saisie par l'entreprise
-
-    CREATE TABLE IF NOT EXISTS depot_fichiers(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      depot_ligne_id INTEGER,
-      nom TEXT, taille INTEGER,
-      contenu_id INTEGER,             -- référence stockage.py (un fichier commun = un seul contenu)
-      extrait TEXT,                   -- pages d'un PDF ("12-30"), fichier dans un ZIP, ou vide
-      commun INTEGER DEFAULT 0);      -- 1 = vient du dossier commun de l'envoi
-    """)
-    stockage.creer_tables(connexion)
-
-    # --- Migrations : colonnes ajoutées au fil des versions ---
-    # On tente chaque ALTER ; s'il échoue (colonne déjà présente), on ignore.
-    migrations = [
-        "ALTER TABLE positions ADD COLUMN archive INTEGER DEFAULT 0",   # anciens visas
-        "ALTER TABLE positions ADD COLUMN rem_histo TEXT",              # commentaire interne SB
-        "ALTER TABLE positions ADD COLUMN controles TEXT",              # points de contrôle
-        "ALTER TABLE positions ADD COLUMN marque_moe TEXT",             # proposition MOE (import)
-        "ALTER TABLE positions ADD COLUMN type_moe TEXT",               # proposition MOE (import)
-        "ALTER TABLE positions ADD COLUMN mt_verrou INTEGER DEFAULT 0", # 1 = MOE grisé/verrouillé
-        "ALTER TABLE lots ADD COLUMN chemin_fichiers TEXT",             # ancien stockage disque
-        "ALTER TABLE lots ADD COLUMN chemin_opc TEXT",                  # ancien export OPC
-        "ALTER TABLE projets ADD COLUMN archive INTEGER DEFAULT 0",     # projets archivés
-        "ALTER TABLE chefs ADD COLUMN email TEXT",                      # interlocuteur bordereau
-        "ALTER TABLE chefs ADD COLUMN telephone TEXT",
-        "ALTER TABLE lots ADD COLUMN lot_numero TEXT",                  # ex. "05"
-        "ALTER TABLE lots ADD COLUMN lot_denomination TEXT",            # ex. "CHAUFFAGE VENTILATION"
-        "ALTER TABLE lots ADD COLUMN contact_tel TEXT",
-        "ALTER TABLE lots ADD COLUMN delai_visa_sb INTEGER DEFAULT 10", # jours ouvrés pour viser
-        "ALTER TABLE fichiers ADD COLUMN contenu_id INTEGER",           # référence stockage.py
-        "ALTER TABLE chefs ADD COLUMN team_id INTEGER",                 # équipe du chef de projet
-        "ALTER TABLE lots ADD COLUMN entreprise_id INTEGER",            # fiche entreprise du titulaire
-        "ALTER TABLE lots ADD COLUMN contact_id INTEGER",               # chargé d'affaires du lot
-        "ALTER TABLE contacts_entreprise ADD COLUMN civ TEXT",          # M. / Mme
-        "ALTER TABLE contacts_entreprise ADD COLUMN telephone TEXT",
-        "ALTER TABLE positions ADD COLUMN visa_bordereau_id INTEGER",   # ancien visa : son bordereau
-        "ALTER TABLE positions ADD COLUMN origine_id INTEGER",          # ancien visa : position d'origine
-        "ALTER TABLE depot_lignes ADD COLUMN libre_type TEXT DEFAULT ''",  # soumission libre (portail)
-        "ALTER TABLE depot_lignes ADD COLUMN libre_pos TEXT DEFAULT ''",
-        "ALTER TABLE depot_lignes ADD COLUMN libre_des TEXT DEFAULT ''",
-    ]
-    for requete_alter in migrations:
-        try:
-            curseur.execute(requete_alter)
-        except sqlite3.OperationalError:
-            pass  # La colonne existe déjà : rien à faire.
-    _rattacher_lots_sans_fiche(connexion)
-    _rattacher_contacts_lots(connexion)
-    # Chargés d'affaires sans civilité (créés avant qu'elle existe) : celle
-    # recopiée dans un de leurs lots, sinon « M. ».
-    connexion.execute(
-        """UPDATE contacts_entreprise SET civ = COALESCE(
-               (SELECT l.contact_civ FROM lots l WHERE l.contact_id = contacts_entreprise.id
-                AND IFNULL(l.contact_civ, '') <> '' LIMIT 1), 'M.')
-           WHERE IFNULL(civ, '') = ''""")
-
-    # --- Table des trames + table d'apprentissage des associations ---
-    curseur.execute("""CREATE TABLE IF NOT EXISTS trames(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      nom TEXT UNIQUE, docs TEXT, controles TEXT)""")
-    try:
-        curseur.execute("ALTER TABLE trames ADD COLUMN keywords TEXT")
-    except sqlite3.OperationalError:
-        pass
-    curseur.execute("""CREATE TABLE IF NOT EXISTS assoc(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      des TEXT, trame TEXT, date TEXT)""")  # mémoire des validations de trame
-
-    # --- Trames par défaut : seulement dans une base neuve, pour qu'une trame
-    #     renommée ou supprimée par l'utilisateur ne réapparaisse pas. ---
-    nb_trames = curseur.execute("SELECT COUNT(*) FROM trames").fetchone()[0]
+    """Prépare une base neuve (à appeler au démarrage, une fois la base MongoDB
+    branchée : voir donnees.py). Seules les trames sont installées."""
+    # --- Trames (MongoDB) : les trames système toujours présentes ; les trames
+    #     livrées seulement dans une base neuve, pour qu'une trame renommée ou
+    #     supprimée par l'utilisateur ne réapparaisse pas. ---
+    base_neuve = not donnees.existe("trames", {})
+    systeme_presentes = []
+    for trame in donnees.tous("trames", {"nom": donnees.Dans(list(DEFAULT_TRAMES))}):
+        systeme_presentes.append(trame["nom"])
     for nom_trame in DEFAULT_TRAMES:
-        contenu = DEFAULT_TRAMES[nom_trame]
-        _inserer_trame(curseur, nom_trame, contenu["docs"], contenu["ctrl"], contenu["kw"])
-    if nb_trames == 0:
+        if nom_trame not in systeme_presentes:
+            contenu = DEFAULT_TRAMES[nom_trame]
+            _inserer_trame(nom_trame, contenu["docs"], contenu["ctrl"], contenu["kw"])
+    if base_neuve:
         for trame in trames_par_defaut():
             if trame["nom"] not in TRAMES_SYSTEME:
-                _inserer_trame(curseur, trame["nom"], trame["docs"], trame["ctrl"], trame["kw"])
-    # Trame « Autre document » restée telle qu'installée : son document attendu
-    # « Document à fournir » devient « Fiche technique » (retour du 30/10/2026).
-    curseur.execute("UPDATE trames SET docs=? WHERE nom=? AND docs=?",
-                    (json.dumps(["Fiche technique"], ensure_ascii=False), TRAME_AUTRE,
-                     json.dumps(["Document à fournir"], ensure_ascii=False)))
-
-    connexion.commit()
-    connexion.close()
+                _inserer_trame(trame["nom"], trame["docs"], trame["ctrl"], trame["kw"])
 
 
 # ============================================================================
@@ -360,24 +172,15 @@ def init_db():
 
 def get_chefs():
     """Renvoie la liste des chefs de projet, triée par nom.
-    Chaque élément est un dictionnaire {code, nom, email, telephone}."""
-    connexion = conn()
-    lignes = connexion.execute("SELECT * FROM chefs ORDER BY nom").fetchall()
-    connexion.close()
-    resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
-    return resultat
+    Chaque élément est un dictionnaire {id, code, nom, email, telephone, team_id}."""
+    return donnees.tous("chefs", tri="nom")
 
 
 def get_chef(code):
     """Renvoie un chef de projet (dictionnaire) à partir de son code, ou None."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM chefs WHERE code=?", (code,)).fetchone()
-    connexion.close()
-    if ligne is None:
+    if not code:
         return None
-    return dict(ligne)
+    return donnees.premier("chefs", {"code": code})
 
 
 def add_chef(nom_complet, email="", telephone=""):
@@ -393,64 +196,51 @@ def add_chef(nom_complet, email="", telephone=""):
     if initiales == "":
         initiales = "CP"
     # Recherche d'un code libre (MD, puis MD2, MD3...).
-    connexion = conn()
     code = initiales
     numero = 1
-    while connexion.execute("SELECT 1 FROM chefs WHERE code=?", (code,)).fetchone():
+    while donnees.existe("chefs", {"code": code}):
         numero = numero + 1
         code = f"{initiales}{numero}"
-    connexion.execute("INSERT INTO chefs(code, nom, email, telephone) VALUES(?,?,?,?)",
-                      (code, nom_complet, email, telephone))
-    connexion.commit()
-    connexion.close()
+    donnees.ajouter("chefs", {"code": code, "nom": nom_complet, "email": email,
+                              "telephone": telephone})
     return code
 
 
 def update_chef(code, nom, email="", telephone=""):
     """Modifie le nom, l'email et le téléphone d'un chef (le code ne change pas)."""
-    connexion = conn()
-    connexion.execute("UPDATE chefs SET nom=?, email=?, telephone=? WHERE code=?",
-                      (nom, email, telephone, code))
-    connexion.commit()
-    connexion.close()
+    chef = get_chef(code)
+    if chef is not None:
+        donnees.changer("chefs", chef["id"], {"nom": nom, "email": email, "telephone": telephone})
 
 
 def delete_chef(code):
     """Supprime un chef de projet, UNIQUEMENT s'il n'a plus de projet rattaché.
     Renvoie (True, "") en cas de succès, sinon (False, message d'explication)."""
-    connexion = conn()
-    nb_projets = connexion.execute(
-        "SELECT COUNT(*) FROM projets WHERE chef=?", (code,)).fetchone()[0]
+    nb_projets = donnees.compter("projets", {"chef": code})
     if nb_projets > 0:
-        connexion.close()
         return False, f"{nb_projets} projet(s) rattaché(s) — réaffectez ou supprimez-les d'abord."
-    connexion.execute("DELETE FROM chefs WHERE code=?", (code,))
-    connexion.commit()
-    connexion.close()
+    chef = get_chef(code)
+    if chef is not None:
+        donnees.supprimer("chefs", chef["id"])
     return True, ""
 
 
 def set_chef_team(code, team_id):
     """Rattache un chef de projet à une équipe (team_id=None : aucune équipe)."""
-    connexion = conn()
-    connexion.execute("UPDATE chefs SET team_id=? WHERE code=?", (team_id, code))
-    connexion.commit()
-    connexion.close()
+    chef = get_chef(code)
+    if chef is not None:
+        donnees.changer("chefs", chef["id"], {"team_id": team_id})
 
 
 def get_teams():
     """Liste des équipes, triées par nom. Chaque équipe : {id, nom, chefs}
     où chefs est la liste des codes des chefs de projet rattachés."""
-    connexion = conn()
     equipes = []
-    for ligne in connexion.execute("SELECT * FROM teams ORDER BY nom").fetchall():
-        equipe = dict(ligne)
+    for equipe in donnees.tous("teams", tri="nom"):
         equipe["chefs"] = []
-        for chef in connexion.execute(
-                "SELECT code FROM chefs WHERE team_id=? ORDER BY nom", (equipe["id"],)).fetchall():
+        for chef in donnees.tous("chefs", {"team_id": equipe["id"]}, tri="nom"):
             equipe["chefs"].append(chef["code"])
         equipes.append(equipe)
-    connexion.close()
     return equipes
 
 
@@ -459,15 +249,9 @@ def add_team(nom):
     nom = (nom or "").strip()
     if nom == "":
         return False, "Le nom de l'équipe est obligatoire."
-    connexion = conn()
-    if connexion.execute("SELECT 1 FROM teams WHERE nom=?", (nom,)).fetchone():
-        connexion.close()
+    if donnees.existe("teams", {"nom": nom}):
         return False, f"L'équipe « {nom} » existe déjà."
-    curseur = connexion.execute("INSERT INTO teams(nom) VALUES(?)", (nom,))
-    nouvel_id = curseur.lastrowid
-    connexion.commit()
-    connexion.close()
-    return True, nouvel_id
+    return True, donnees.ajouter("teams", {"nom": nom})
 
 
 def rename_team(team_id, nom):
@@ -475,43 +259,58 @@ def rename_team(team_id, nom):
     nom = (nom or "").strip()
     if nom == "":
         return False, "Le nom de l'équipe est obligatoire."
-    connexion = conn()
-    if connexion.execute("SELECT 1 FROM teams WHERE nom=? AND id<>?", (nom, team_id)).fetchone():
-        connexion.close()
+    homonyme = donnees.premier("teams", {"nom": nom})
+    if homonyme is not None and homonyme["id"] != team_id:
         return False, f"L'équipe « {nom} » existe déjà."
-    connexion.execute("UPDATE teams SET nom=? WHERE id=?", (nom, team_id))
-    connexion.commit()
-    connexion.close()
+    donnees.changer("teams", team_id, {"nom": nom})
     return True, ""
 
 
 def delete_team(team_id):
     """Supprime une équipe ; ses chefs de projet restent, sans équipe."""
-    connexion = conn()
-    connexion.execute("UPDATE chefs SET team_id=NULL WHERE team_id=?", (team_id,))
-    connexion.execute("DELETE FROM teams WHERE id=?", (team_id,))
-    connexion.commit()
-    connexion.close()
+    donnees.changer_tous("chefs", {"team_id": team_id}, {"team_id": None})
+    donnees.supprimer("teams", team_id)
 
 
 def get_projets_team(team_id, archive=0):
     """Projets de tous les chefs de projet d'une équipe."""
-    connexion = conn()
-    lignes = connexion.execute(
-        """SELECT p.* FROM projets p JOIN chefs c ON c.code = p.chef
-           WHERE c.team_id=? AND IFNULL(p.archive,0)=? ORDER BY p.code""",
-        (team_id, archive)).fetchall()
-    connexion.close()
+    codes_chefs = []
+    for chef in donnees.tous("chefs", {"team_id": team_id}):
+        codes_chefs.append(chef["code"])
     resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
+    for projet in get_projets(archive=archive):
+        if projet["chef"] in codes_chefs:
+            resultat.append(projet)
     return resultat
 
 
-def interlocuteur(projet):
-    """Interlocuteur Solares Bauen écrit dans le bordereau et signataire des
-    relances. En attendant la connexion Microsoft 365, c'est le chef de projet
-    du projet. Renvoie {nom, email, telephone} (valeurs vides si inconnu)."""
+def _nom_depuis_adresse(adresse):
+    """« prenom.nom@solares-bauen.fr » -> « Prenom NOM » (faute de mieux)."""
+    morceaux = (adresse or "").split("@")[0].replace("_", ".").split(".")
+    morceaux = [morceau for morceau in morceaux if morceau]
+    if not morceaux:
+        return ""
+    if len(morceaux) == 1:
+        return morceaux[0].capitalize()
+    return " ".join([morceau.capitalize() for morceau in morceaux[:-1]] + [morceaux[-1].upper()])
+
+
+def interlocuteur(projet, utilisateur=None, nom_du_compte=""):
+    """Interlocuteur Solares Bauen écrit dans le bordereau (« Votre interlocuteur »).
+    - utilisateur = adresse Microsoft de la personne connectée : c'est elle.
+      Si elle figure parmi les chefs de projet (même adresse), sa fiche donne
+      le nom et le téléphone ; sinon, le nom de son compte Microsoft
+      (nom_du_compte), ou à défaut celui déduit de l'adresse, sans téléphone.
+    - sans utilisateur (démos) : le chef de projet du projet.
+    Renvoie {nom, email, telephone} (valeurs vides si inconnu)."""
+    adresse = (utilisateur or "").strip().lower()
+    if adresse:
+        for chef in get_chefs():
+            if (chef.get("email") or "").strip().lower() == adresse:
+                return {"nom": chef.get("nom") or "", "email": chef.get("email") or "",
+                        "telephone": chef.get("telephone") or ""}
+        nom = (nom_du_compte or "").strip() or _nom_depuis_adresse(adresse)
+        return {"nom": nom, "email": adresse, "telephone": ""}
     chef = get_chef(projet.get("chef")) if projet else None
     if chef is None:
         return {"nom": "", "email": "", "telephone": ""}
@@ -524,33 +323,21 @@ def interlocuteur(projet):
 # ============================================================================
 
 def get_projets(chef=None, archive=0):
-    """Liste les projets. Par défaut : uniquement les projets ACTIFS (archive=0).
+    """Liste les projets, triés par code. Par défaut : uniquement les projets
+    ACTIFS (archive=0).
     - chef : si fourni, filtre sur ce chef de projet.
     - archive=1 : renvoie au contraire les projets archivés."""
-    connexion = conn()
+    filtre = {"archive": int(archive)}
     if chef:
-        lignes = connexion.execute(
-            "SELECT * FROM projets WHERE IFNULL(archive,0)=? AND chef=? ORDER BY code",
-            (archive, chef)).fetchall()
-    else:
-        lignes = connexion.execute(
-            "SELECT * FROM projets WHERE IFNULL(archive,0)=? ORDER BY code",
-            (archive,)).fetchall()
-    connexion.close()
-    resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
-    return resultat
+        filtre["chef"] = chef
+    return donnees.tous("projets", filtre, tri="code")
 
 
 def get_projet(code):
     """Renvoie un projet (dictionnaire) à partir de son code, ou None."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM projets WHERE code=?", (code,)).fetchone()
-    connexion.close()
-    if ligne is None:
+    if not code:
         return None
-    return dict(ligne)
+    return donnees.premier("projets", {"code": code})
 
 
 def _verifier_projet(code, nom, moa, adresse):
@@ -581,17 +368,11 @@ def add_projet(code, nom, chef, moa, adresse):
     erreur = _verifier_projet(code, nom, moa, adresse)
     if erreur:
         return False, erreur
-    connexion = conn()
-    existant = connexion.execute("SELECT nom FROM projets WHERE code=?", (code,)).fetchone()
+    existant = get_projet(code)
     if existant:
-        connexion.close()
         return False, f"Le code {code} est déjà utilisé par le projet « {existant['nom']} »."
-    connexion.execute(
-        """INSERT INTO projets(code, nom, chef, moa, operation, adresse, archive)
-           VALUES(?,?,?,?,?,?,0)""",
-        (code, nom.strip(), chef, moa.strip(), nom.strip(), adresse.strip()))
-    connexion.commit()
-    connexion.close()
+    donnees.ajouter("projets", {"code": code, "nom": nom.strip(), "chef": chef, "moa": moa.strip(),
+                                "operation": nom.strip(), "adresse": adresse.strip(), "archive": 0})
     return True, ""
 
 
@@ -601,46 +382,38 @@ def update_projet(code, nom, chef, moa, adresse):
     erreur = _verifier_projet(code, nom, moa, adresse)
     if erreur:
         return False, erreur
-    connexion = conn()
-    connexion.execute(
-        "UPDATE projets SET nom=?, chef=?, moa=?, operation=?, adresse=? WHERE code=?",
-        (nom.strip(), chef, moa.strip(), nom.strip(), adresse.strip(), code))
-    connexion.commit()
-    connexion.close()
+    projet = get_projet(code)
+    if projet is None:
+        return False, "Projet introuvable."
+    donnees.changer("projets", projet["id"], {"nom": nom.strip(), "chef": chef, "moa": moa.strip(),
+                                              "operation": nom.strip(), "adresse": adresse.strip()})
     return True, ""
 
 
 def set_projet_archive(code, valeur):
     """Archive (valeur=1) ou restaure (valeur=0) un projet.
-    Rien n'est supprimé : le projet sort simplement des listes de sélection."""
-    connexion = conn()
-    connexion.execute("UPDATE projets SET archive=? WHERE code=?", (int(valeur), code))
-    connexion.commit()
-    connexion.close()
+    Rien n'est supprimé : le projet sort simplement des listes de sélection.
+    La date d'archivage est notée : deux ans après, le projet part en archive
+    sur Bifrost (page Administration)."""
+    projet = get_projet(code)
+    if projet is None:
+        return
+    if not int(valeur) and projet["archive_bifrost"]:
+        return   # contenu parti sur Bifrost : le projet reste archivé
+    if int(valeur):
+        date_archive = projet["date_archive"] or dt.date.today().isoformat()
+    else:
+        date_archive = ""
+    donnees.changer("projets", projet["id"], {"archive": int(valeur), "date_archive": date_archive})
 
 
 def delete_projet(code):
     """Supprime DÉFINITIVEMENT un projet et tout ce qu'il contient :
-    lots, positions, références de fichiers, relances et rappels."""
-    connexion = conn()
-    # 1. On récupère les identifiants de toutes les positions du projet.
-    identifiants = []
-    for ligne in connexion.execute("SELECT id FROM positions WHERE projet=?", (code,)).fetchall():
-        identifiants.append(ligne[0])
-    # 2. On supprime les références de fichiers liées à ces positions.
-    if identifiants:
-        marqueurs = ",".join("?" * len(identifiants))
-        connexion.execute(f"DELETE FROM fichiers WHERE position_id IN ({marqueurs})", identifiants)
-    # 3. Puis les positions, relances, rappels, lots, et le projet lui-même.
-    connexion.execute("DELETE FROM positions WHERE projet=?", (code,))
-    connexion.execute("DELETE FROM relances WHERE projet=?", (code,))
-    connexion.execute("DELETE FROM rappels_sb WHERE projet=?", (code,))
-    connexion.execute("DELETE FROM bordereaux WHERE projet=?", (code,))
-    _supprimer_depots(connexion, "projet=?", (code,))
-    connexion.execute("DELETE FROM lots WHERE projet=?", (code,))
-    connexion.execute("DELETE FROM projets WHERE code=?", (code,))
-    connexion.commit()
-    connexion.close()
+    lots, positions, références de fichiers, relances, rappels, bordereaux
+    et dépôts du portail."""
+    for lot in donnees.tous("lots", {"projet": code}):
+        delete_lot(lot["id"])
+    donnees.supprimer_tous("projets", {"code": code})
 
 
 # ============================================================================
@@ -665,24 +438,12 @@ def libelle_lot(lot):
 
 def get_lots(projet):
     """Liste les lots d'un projet (dictionnaires), triés par numéro puis libellé."""
-    connexion = conn()
-    lignes = connexion.execute(
-        "SELECT * FROM lots WHERE projet=? ORDER BY lot_numero, lot", (projet,)).fetchall()
-    connexion.close()
-    resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
-    return resultat
+    return donnees.tous("lots", {"projet": projet}, tri=("lot_numero", "lot"))
 
 
 def get_lot(lot_id):
     """Renvoie un lot (dictionnaire) à partir de son identifiant, ou None."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM lots WHERE id=?", (lot_id,)).fetchone()
-    connexion.close()
-    if ligne is None:
-        return None
-    return dict(ligne)
+    return donnees.un("lots", lot_id)
 
 
 def add_lot(projet, numero, denomination, entreprise="", adresse="", civ="M.", nom="",
@@ -692,85 +453,64 @@ def add_lot(projet, numero, denomination, entreprise="", adresse="", civ="M.", n
     - entreprise, adresse   : destinataire du bordereau (adresse sur 2 lignes) ;
     - civ, nom, email, telephone : interlocuteur côté titulaire."""
     libelle = libelle_lot({"lot_numero": numero, "lot_denomination": denomination})
-    connexion = conn()
-    curseur = connexion.cursor()
-    curseur.execute(
-        """INSERT INTO lots(projet, lot, lot_numero, lot_denomination, entreprise,
-                            contact_civ, contact_nom, contact_email, contact_tel, contact_adr,
-                            visa_no, indice, freq_jours, delai_visa_sb)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (projet, libelle, numero, denomination, entreprise, civ, nom, email, telephone,
-         adresse, "VISA N°01", "rev0", FREQ_RELANCE, DELAI_VISA_SB))
-    nouvel_id = curseur.lastrowid
     # Le titulaire saisi est rattaché à sa fiche entreprise (créée si besoin).
-    entreprise_id = _trouver_ou_creer_entreprise(connexion, entreprise, adresse)
-    connexion.execute("UPDATE lots SET entreprise_id=? WHERE id=?", (entreprise_id, nouvel_id))
-    connexion.commit()
-    connexion.close()
+    entreprise_id = _trouver_ou_creer_entreprise(entreprise, adresse)
+    nouvel_id = donnees.ajouter("lots", {
+        "projet": projet, "lot": libelle, "lot_numero": numero, "lot_denomination": denomination,
+        "entreprise": entreprise, "entreprise_id": entreprise_id, "contact_civ": civ,
+        "contact_nom": nom, "contact_email": email, "contact_tel": telephone,
+        "contact_adr": adresse, "visa_no": "VISA N°01", "indice": "rev0",
+        "freq_jours": FREQ_RELANCE, "delai_visa_sb": DELAI_VISA_SB})
+    _rattacher_contact_lot(nouvel_id)
     return nouvel_id
 
 
 def save_lot(lot_dict):
     """Enregistre toutes les informations modifiables d'un lot."""
     libelle = libelle_lot(lot_dict)
-    connexion = conn()
-    connexion.execute(
-        """UPDATE lots SET lot=?, lot_numero=?, lot_denomination=?, entreprise=?,
-                 contact_civ=?, contact_nom=?, contact_email=?, contact_tel=?, contact_adr=?,
-                 visa_no=?, indice=?, freq_jours=?, delai_visa_sb=?
-           WHERE id=?""",
-        (libelle,
-         lot_dict.get("lot_numero") or "",
-         lot_dict.get("lot_denomination") or "",
-         lot_dict.get("entreprise") or "",
-         lot_dict.get("contact_civ") or "M.",
-         lot_dict.get("contact_nom") or "",
-         lot_dict.get("contact_email") or "",
-         lot_dict.get("contact_tel") or "",
-         lot_dict.get("contact_adr") or "",
-         lot_dict.get("visa_no") or "",
-         lot_dict.get("indice") or "",
-         int(lot_dict.get("freq_jours") or FREQ_RELANCE),
-         int(lot_dict.get("delai_visa_sb") or DELAI_VISA_SB),
-         lot_dict["id"]))
     # Le titulaire saisi (texte) est rattaché à sa fiche entreprise.
-    # (En 1c.6, l'Administration choisira directement la fiche dans une liste.)
-    entreprise_id = _trouver_ou_creer_entreprise(
-        connexion, lot_dict.get("entreprise"), lot_dict.get("contact_adr"))
-    connexion.execute("UPDATE lots SET entreprise_id=? WHERE id=?", (entreprise_id, lot_dict["id"]))
-    connexion.commit()
-    connexion.close()
+    entreprise_id = _trouver_ou_creer_entreprise(lot_dict.get("entreprise"), lot_dict.get("contact_adr"))
+    donnees.changer("lots", lot_dict["id"], {
+        "lot": libelle,
+        "lot_numero": lot_dict.get("lot_numero") or "",
+        "lot_denomination": lot_dict.get("lot_denomination") or "",
+        "entreprise": lot_dict.get("entreprise") or "",
+        "entreprise_id": entreprise_id,
+        "contact_civ": lot_dict.get("contact_civ") or "M.",
+        "contact_nom": lot_dict.get("contact_nom") or "",
+        "contact_email": lot_dict.get("contact_email") or "",
+        "contact_tel": lot_dict.get("contact_tel") or "",
+        "contact_adr": lot_dict.get("contact_adr") or "",
+        "visa_no": lot_dict.get("visa_no") or "",
+        "indice": lot_dict.get("indice") or "",
+        "freq_jours": int(lot_dict.get("freq_jours") or FREQ_RELANCE),
+        "delai_visa_sb": int(lot_dict.get("delai_visa_sb") or DELAI_VISA_SB)})
+    _rattacher_contact_lot(lot_dict["id"])
 
 
 def delete_lot(lot_id):
     """Supprime DÉFINITIVEMENT un lot : positions, références de fichiers,
-    relances et rappels."""
-    connexion = conn()
-    identifiants = []
-    for ligne in connexion.execute("SELECT id FROM positions WHERE lot_id=?", (lot_id,)).fetchall():
-        identifiants.append(ligne[0])
-    if identifiants:
-        marqueurs = ",".join("?" * len(identifiants))
-        connexion.execute(f"DELETE FROM fichiers WHERE position_id IN ({marqueurs})", identifiants)
-    connexion.execute("DELETE FROM positions WHERE lot_id=?", (lot_id,))
-    connexion.execute("DELETE FROM relances WHERE lot_id=?", (lot_id,))
-    connexion.execute("DELETE FROM rappels_sb WHERE lot_id=?", (lot_id,))
-    connexion.execute("DELETE FROM bordereaux WHERE lot_id=?", (lot_id,))
-    _supprimer_depots(connexion, "lot_id=?", (lot_id,))
-    connexion.execute("DELETE FROM lots WHERE id=?", (lot_id,))
-    connexion.commit()
-    connexion.close()
+    relances, rappels, bordereaux (et leurs visas) et dépôts du portail.
+    Le contenu des fichiers reste sur Bifrost (aucune destruction de pièce)."""
+    for position in donnees.tous("positions", {"lot_id": lot_id}):
+        donnees.supprimer_tous("fichiers", {"position_id": position["id"]})
+        donnees.supprimer("positions", position["id"])
+    donnees.supprimer_tous("relances", {"lot_id": lot_id})
+    donnees.supprimer_tous("rappels_sb", {"lot_id": lot_id})
+    donnees.supprimer_tous("visas", {"lot_id": lot_id})
+    donnees.supprimer_tous("bordereaux", {"lot_id": lot_id})
+    _supprimer_depots({"lot_id": lot_id})
+    donnees.supprimer("lots", lot_id)
 
 
-def _supprimer_depots(connexion, condition, valeurs):
-    """Supprime les dépôts du portail qui répondent à la condition (ex. "lot_id=?"),
-    avec leurs lignes et leurs fichiers. Utilisé à la suppression d'un lot ou d'un projet."""
-    for depot in connexion.execute(f"SELECT id FROM depots WHERE {condition}", valeurs).fetchall():
-        for ligne in connexion.execute(
-                "SELECT id FROM depot_lignes WHERE depot_id=?", (depot["id"],)).fetchall():
-            connexion.execute("DELETE FROM depot_fichiers WHERE depot_ligne_id=?", (ligne["id"],))
-        connexion.execute("DELETE FROM depot_lignes WHERE depot_id=?", (depot["id"],))
-        connexion.execute("DELETE FROM depots WHERE id=?", (depot["id"],))
+def _supprimer_depots(filtre):
+    """Supprime les dépôts du portail qui répondent au filtre (ex. {"lot_id": 3}),
+    avec leurs lignes et leurs fichiers."""
+    for depot in donnees.tous("depots", filtre):
+        for ligne in donnees.tous("depot_lignes", {"depot_id": depot["id"]}):
+            donnees.supprimer_tous("depot_fichiers", {"depot_ligne_id": ligne["id"]})
+            donnees.supprimer("depot_lignes", ligne["id"])
+        donnees.supprimer("depots", depot["id"])
 
 
 # ============================================================================
@@ -803,94 +543,72 @@ def _cle_entreprise(nom):
     return " ".join(_norm(nom).split())
 
 
-def _trouver_entreprise(connexion, nom, sauf_id=None):
+def _trouver_entreprise(nom, sauf_id=None):
     """Identifiant de la fiche portant ce nom (à la casse et aux accents près), ou None."""
     cle = _cle_entreprise(nom)
-    for ligne in connexion.execute("SELECT id, nom FROM entreprises").fetchall():
-        if _cle_entreprise(ligne["nom"]) == cle and ligne["id"] != sauf_id:
-            return ligne["id"]
+    for fiche in donnees.tous("entreprises"):
+        if _cle_entreprise(fiche["nom"]) == cle and fiche["id"] != sauf_id:
+            return fiche["id"]
     return None
 
 
-def _trouver_ou_creer_entreprise(connexion, nom, adresse=""):
+def _trouver_ou_creer_entreprise(nom, adresse=""):
     """Identifiant de la fiche de cette entreprise ; la crée si elle n'existe pas.
     Renvoie None si le nom est vide (lot sans titulaire)."""
     nom = (nom or "").strip()
     if nom == "":
         return None
-    existante = _trouver_entreprise(connexion, nom)
+    existante = _trouver_entreprise(nom)
     if existante is not None:
         return existante
-    curseur = connexion.execute("INSERT INTO entreprises(nom, adresse, actif) VALUES(?,?,1)",
-                                (nom, (adresse or "").strip()))
-    return curseur.lastrowid
+    return donnees.ajouter("entreprises", {"nom": nom, "adresse": (adresse or "").strip(), "actif": 1})
 
 
-def _rattacher_lots_sans_fiche(connexion):
-    """Migration : chaque lot dont le titulaire n'est encore qu'un texte libre est
-    rattaché à une fiche entreprise (créée avec l'adresse du premier lot trouvé)."""
-    lots_sans_fiche = connexion.execute(
-        "SELECT id, entreprise, contact_adr FROM lots WHERE entreprise_id IS NULL ORDER BY id").fetchall()
-    for lot in lots_sans_fiche:
-        entreprise_id = _trouver_ou_creer_entreprise(connexion, lot["entreprise"], lot["contact_adr"])
-        if entreprise_id is not None:
-            connexion.execute("UPDATE lots SET entreprise_id=? WHERE id=?", (entreprise_id, lot["id"]))
+def _rattacher_contact_lot(lot_id):
+    """Lot sans chargé d'affaires mais avec un interlocuteur titulaire saisi en
+    texte (nom + mail valide) : il devient le chargé d'affaires du lot. On reprend
+    le contact de l'entreprise qui a le même mail, ou on le crée dans sa liste."""
+    lot = get_lot(lot_id)
+    if lot is None or lot["contact_id"] or not lot["entreprise_id"]:
+        return
+    email = (lot["contact_email"] or "").strip()
+    nom = (lot["contact_nom"] or "").strip()
+    if nom == "" or not FORME_EMAIL.match(email):
+        return
+    contact_id = None
+    for contact in donnees.tous("contacts_entreprise", {"entreprise_id": lot["entreprise_id"], "actif": 1}):
+        if contact["email"].lower() == email.lower():
+            contact_id = contact["id"]
+    if contact_id is None:
+        contact_id = donnees.ajouter("contacts_entreprise", {
+            "entreprise_id": lot["entreprise_id"], "civ": lot["contact_civ"] or "M.", "nom": nom,
+            "email": email, "telephone": lot["contact_tel"] or "", "actif": 1})
+    donnees.changer("lots", lot_id, {"contact_id": contact_id})
 
 
-def _rattacher_contacts_lots(connexion):
-    """Migration : l'interlocuteur titulaire saisi en texte dans un lot devient le
-    chargé d'affaires du lot. On reprend le contact de l'entreprise qui a le même
-    mail, ou on le crée dans la liste de l'entreprise."""
-    lots = connexion.execute(
-        """SELECT id, entreprise_id, contact_civ, contact_nom, contact_email, contact_tel FROM lots
-           WHERE contact_id IS NULL AND entreprise_id IS NOT NULL""").fetchall()
-    for lot in lots:
-        email = (lot["contact_email"] or "").strip()
-        nom = (lot["contact_nom"] or "").strip()
-        if nom == "" or not FORME_EMAIL.match(email):
-            continue
-        existant = connexion.execute(
-            """SELECT id FROM contacts_entreprise
-               WHERE entreprise_id=? AND lower(email)=lower(?) AND actif=1""",
-            (lot["entreprise_id"], email)).fetchone()
-        if existant is not None:
-            contact_id = existant["id"]
-        else:
-            curseur = connexion.execute(
-                """INSERT INTO contacts_entreprise(entreprise_id, civ, nom, email, telephone, actif)
-                   VALUES(?,?,?,?,?,1)""",
-                (lot["entreprise_id"], lot["contact_civ"] or "M.", nom, email, lot["contact_tel"] or ""))
-            contact_id = curseur.lastrowid
-        connexion.execute("UPDATE lots SET contact_id=? WHERE id=?", (contact_id, lot["id"]))
+def _sans_mot_de_passe(fiche):
+    """Fiche entreprise pour l'interface : a_compte en plus, jamais le hachage."""
+    fiche["a_compte"] = bool(fiche["identifiant"] and fiche["mdp_hache"])
+    del fiche["mdp_hache"]   # le hachage ne sort jamais de core
+    return fiche
 
 
 def get_entreprises():
     """Liste des fiches entreprises, triées par nom. Chaque élément contient en plus :
     nb_lots (lots rattachés) et a_compte (True si un compte portail existe)."""
-    connexion = conn()
     resultat = []
-    for ligne in connexion.execute("SELECT * FROM entreprises ORDER BY nom").fetchall():
-        entreprise = dict(ligne)
-        entreprise["nb_lots"] = connexion.execute(
-            "SELECT COUNT(*) FROM lots WHERE entreprise_id=?", (entreprise["id"],)).fetchone()[0]
-        entreprise["a_compte"] = bool(entreprise["identifiant"] and entreprise["mdp_hache"])
-        del entreprise["mdp_hache"]   # le hachage ne sort jamais de core
-        resultat.append(entreprise)
-    connexion.close()
+    for entreprise in donnees.tous("entreprises", tri="nom"):
+        entreprise["nb_lots"] = donnees.compter("lots", {"entreprise_id": entreprise["id"]})
+        resultat.append(_sans_mot_de_passe(entreprise))
     return resultat
 
 
 def get_entreprise(entreprise_id):
     """Renvoie une fiche entreprise (sans le mot de passe haché), ou None."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM entreprises WHERE id=?", (entreprise_id,)).fetchone()
-    connexion.close()
-    if ligne is None:
+    fiche = donnees.un("entreprises", entreprise_id)
+    if fiche is None:
         return None
-    entreprise = dict(ligne)
-    entreprise["a_compte"] = bool(entreprise["identifiant"] and entreprise["mdp_hache"])
-    del entreprise["mdp_hache"]
-    return entreprise
+    return _sans_mot_de_passe(fiche)
 
 
 def add_entreprise(nom, adresse=""):
@@ -899,16 +617,10 @@ def add_entreprise(nom, adresse=""):
     nom = (nom or "").strip()
     if nom == "":
         return False, "Le nom de l'entreprise est obligatoire."
-    connexion = conn()
-    if _trouver_entreprise(connexion, nom) is not None:
-        connexion.close()
+    if _trouver_entreprise(nom) is not None:
         return False, f"L'entreprise « {nom} » existe déjà."
-    curseur = connexion.execute("INSERT INTO entreprises(nom, adresse, actif) VALUES(?,?,1)",
-                                (nom, (adresse or "").strip()))
-    nouvel_id = curseur.lastrowid
-    connexion.commit()
-    connexion.close()
-    return True, nouvel_id
+    return True, donnees.ajouter("entreprises", {"nom": nom, "adresse": (adresse or "").strip(),
+                                                 "actif": 1})
 
 
 def update_entreprise(entreprise_id, nom, adresse=""):
@@ -919,15 +631,10 @@ def update_entreprise(entreprise_id, nom, adresse=""):
     adresse = (adresse or "").strip()
     if nom == "":
         return False, "Le nom de l'entreprise est obligatoire."
-    connexion = conn()
-    if _trouver_entreprise(connexion, nom, sauf_id=entreprise_id) is not None:
-        connexion.close()
+    if _trouver_entreprise(nom, sauf_id=entreprise_id) is not None:
         return False, f"L'entreprise « {nom} » existe déjà."
-    connexion.execute("UPDATE entreprises SET nom=?, adresse=? WHERE id=?", (nom, adresse, entreprise_id))
-    connexion.execute("UPDATE lots SET entreprise=?, contact_adr=? WHERE entreprise_id=?",
-                      (nom, adresse, entreprise_id))
-    connexion.commit()
-    connexion.close()
+    donnees.changer("entreprises", entreprise_id, {"nom": nom, "adresse": adresse})
+    donnees.changer_tous("lots", {"entreprise_id": entreprise_id}, {"entreprise": nom, "contact_adr": adresse})
     return True, ""
 
 
@@ -935,19 +642,13 @@ def delete_entreprise(entreprise_id):
     """Supprime une fiche entreprise, UNIQUEMENT si aucun lot ni aucun dépôt n'y
     est rattaché. Ses chargés d'affaires sont supprimés avec elle.
     Renvoie (True, "") ou (False, message)."""
-    connexion = conn()
-    nb_lots = connexion.execute(
-        "SELECT COUNT(*) FROM lots WHERE entreprise_id=?", (entreprise_id,)).fetchone()[0]
-    nb_depots = connexion.execute(
-        "SELECT COUNT(*) FROM depots WHERE entreprise_id=?", (entreprise_id,)).fetchone()[0]
+    nb_lots = donnees.compter("lots", {"entreprise_id": entreprise_id})
+    nb_depots = donnees.compter("depots", {"entreprise_id": entreprise_id})
     if nb_lots > 0 or nb_depots > 0:
-        connexion.close()
         return False, (f"{nb_lots} lot(s) et {nb_depots} dépôt(s) rattaché(s) — "
                        "changez le titulaire de ces lots d'abord.")
-    connexion.execute("DELETE FROM contacts_entreprise WHERE entreprise_id=?", (entreprise_id,))
-    connexion.execute("DELETE FROM entreprises WHERE id=?", (entreprise_id,))
-    connexion.commit()
-    connexion.close()
+    donnees.supprimer_tous("contacts_entreprise", {"entreprise_id": entreprise_id})
+    donnees.supprimer("entreprises", entreprise_id)
     return True, ""
 
 
@@ -955,34 +656,29 @@ def set_lot_entreprise(lot_id, entreprise_id):
     """Choisit la fiche entreprise titulaire d'un lot ; son nom et son adresse
     sont recopiés dans le lot (destinataire du bordereau). Si l'entreprise
     change, le chargé d'affaires du lot est à désigner à nouveau."""
-    connexion = conn()
-    fiche = connexion.execute("SELECT nom, adresse FROM entreprises WHERE id=?",
-                              (entreprise_id,)).fetchone()
-    lot = connexion.execute("SELECT entreprise_id FROM lots WHERE id=?", (lot_id,)).fetchone()
+    fiche = donnees.un("entreprises", entreprise_id)
+    lot = get_lot(lot_id)
     if fiche is not None and lot is not None:
-        connexion.execute(
-            "UPDATE lots SET entreprise_id=?, entreprise=?, contact_adr=? WHERE id=?",
-            (entreprise_id, fiche["nom"], fiche["adresse"] or "", lot_id))
+        donnees.changer("lots", lot_id, {"entreprise_id": entreprise_id, "entreprise": fiche["nom"],
+                                         "contact_adr": fiche["adresse"] or ""})
         if lot["entreprise_id"] != entreprise_id:
-            _vider_contact_lot(connexion, lot_id)
-        connexion.commit()
-    connexion.close()
+            _vider_contact_lot(lot_id)
 
 
 def get_lots_entreprise(entreprise_id):
     """Lots visibles par l'entreprise sur le portail : tous les lots dont elle est
     titulaire, dans les projets NON archivés. Chaque lot porte en plus
     projet_nom, projet_moa et projet_chef. Triés par projet puis n° de lot."""
-    connexion = conn()
-    lignes = connexion.execute(
-        """SELECT l.*, p.nom AS projet_nom, p.moa AS projet_moa, p.chef AS projet_chef
-           FROM lots l JOIN projets p ON p.code = l.projet
-           WHERE l.entreprise_id=? AND IFNULL(p.archive,0)=0
-           ORDER BY l.projet, l.lot_numero, l.lot""", (entreprise_id,)).fetchall()
-    connexion.close()
     resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
+    for lot in donnees.tous("lots", {"entreprise_id": entreprise_id},
+                            tri=("projet", "lot_numero", "lot")):
+        projet = get_projet(lot["projet"])
+        if projet is None or projet["archive"]:
+            continue
+        lot["projet_nom"] = projet["nom"]
+        lot["projet_moa"] = projet["moa"]
+        lot["projet_chef"] = projet["chef"]
+        resultat.append(lot)
     return resultat
 
 
@@ -997,26 +693,18 @@ def set_compte_entreprise(entreprise_id, identifiant, mot_de_passe):
         return False, "L'identifiant est obligatoire."
     if len(mot_de_passe or "") < LONGUEUR_MINI_MOT_DE_PASSE:
         return False, f"Le mot de passe doit faire au moins {LONGUEUR_MINI_MOT_DE_PASSE} caractères."
-    connexion = conn()
-    autre = connexion.execute("SELECT nom FROM entreprises WHERE identifiant=? AND id<>?",
-                              (identifiant, entreprise_id)).fetchone()
-    if autre is not None:
-        connexion.close()
+    autre = donnees.premier("entreprises", {"identifiant": identifiant})
+    if autre is not None and autre["id"] != entreprise_id:
         return False, f"L'identifiant « {identifiant} » est déjà utilisé par {autre['nom']}."
     hache = bcrypt.hashpw(mot_de_passe.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
-    connexion.execute("UPDATE entreprises SET identifiant=?, mdp_hache=?, actif=1 WHERE id=?",
-                      (identifiant, hache, entreprise_id))
-    connexion.commit()
-    connexion.close()
+    donnees.changer("entreprises", entreprise_id, {"identifiant": identifiant, "mdp_hache": hache,
+                                                   "actif": 1})
     return True, ""
 
 
 def set_compte_actif(entreprise_id, valeur):
     """Active (1) ou désactive (0) le compte portail, sans rien supprimer."""
-    connexion = conn()
-    connexion.execute("UPDATE entreprises SET actif=? WHERE id=?", (int(valeur), entreprise_id))
-    connexion.commit()
-    connexion.close()
+    donnees.changer("entreprises", entreprise_id, {"actif": int(valeur)})
 
 
 # Blocage des connexions au portail, contrôlé CÔTÉ SERVEUR (un rechargement
@@ -1033,14 +721,11 @@ _EMPREINTE_FACTICE = None
 def minutes_de_blocage(identifiant):
     """Minutes restantes de blocage d'un identifiant du portail (0 = pas bloqué)."""
     identifiant = (identifiant or "").strip().lower()
-    debut = dt.datetime.now() - dt.timedelta(minutes=DUREE_BLOCAGE_MINUTES)
-    connexion = conn()
+    debut = (dt.datetime.now() - dt.timedelta(minutes=DUREE_BLOCAGE_MINUTES)).isoformat(timespec="seconds")
     dates = []
-    for ligne in connexion.execute(
-            "SELECT date FROM connexions_echouees WHERE identifiant=? AND date>=? ORDER BY date",
-            (identifiant, debut.isoformat(timespec="seconds"))).fetchall():
-        dates.append(ligne["date"])
-    connexion.close()
+    for echec in donnees.tous("connexions_echouees", {"identifiant": identifiant}, tri="date"):
+        if echec["date"] >= debut:
+            dates.append(echec["date"])
     if len(dates) < MAX_ECHECS_CONNEXION:
         return 0
     # Débloqué quand le premier des échecs comptés sort de la fenêtre.
@@ -1060,9 +745,7 @@ def connexion_entreprise(identifiant, mot_de_passe):
         return None
     if minutes_de_blocage(identifiant):
         return None
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM entreprises WHERE identifiant=?", (identifiant,)).fetchone()
-    connexion.close()
+    ligne = donnees.premier("entreprises", {"identifiant": identifiant})
     if ligne is not None and ligne["mdp_hache"]:
         empreinte = ligne["mdp_hache"].encode("utf-8")
     else:
@@ -1070,19 +753,15 @@ def connexion_entreprise(identifiant, mot_de_passe):
             _EMPREINTE_FACTICE = bcrypt.hashpw(b"identifiant inconnu", bcrypt.gensalt())
         empreinte = _EMPREINTE_FACTICE
     mot_de_passe_juste = bcrypt.checkpw(mot_de_passe.encode("utf-8"), empreinte)
-    connexion = conn()
     if ligne is None or not ligne["mdp_hache"] or not ligne["actif"] or not mot_de_passe_juste:
-        connexion.execute("INSERT INTO connexions_echouees(identifiant, date) VALUES(?, ?)",
-                          (identifiant, _maintenant()))
+        donnees.ajouter("connexions_echouees", {"identifiant": identifiant, "date": _maintenant()})
         # Ménage : les échecs de plus d'un jour ne servent plus à rien.
         hier = (dt.datetime.now() - dt.timedelta(days=1)).isoformat(timespec="seconds")
-        connexion.execute("DELETE FROM connexions_echouees WHERE date<?", (hier,))
-        connexion.commit()
-        connexion.close()
+        for echec in donnees.tous("connexions_echouees"):
+            if echec["date"] < hier:
+                donnees.supprimer("connexions_echouees", echec["id"])
         return None
-    connexion.execute("DELETE FROM connexions_echouees WHERE identifiant=?", (identifiant,))
-    connexion.commit()
-    connexion.close()
+    donnees.supprimer_tous("connexions_echouees", {"identifiant": identifiant})
     return get_entreprise(ligne["id"])
 
 
@@ -1090,31 +769,22 @@ def connexion_entreprise(identifiant, mot_de_passe):
 
 def get_contacts(entreprise_id, actifs_seulement=True):
     """Chargés d'affaires d'une entreprise, triés par nom : [{id, nom, email, actif}]."""
-    connexion = conn()
-    requete = "SELECT * FROM contacts_entreprise WHERE entreprise_id=?"
+    filtre = {"entreprise_id": entreprise_id}
     if actifs_seulement:
-        requete = requete + " AND actif=1"
-    lignes = connexion.execute(requete + " ORDER BY nom", (entreprise_id,)).fetchall()
-    connexion.close()
-    resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
-    return resultat
+        filtre["actif"] = 1
+    return donnees.tous("contacts_entreprise", filtre, tri="nom")
 
 
-def _verifier_contact(connexion, entreprise_id, nom, email, sauf_id=None):
+def _verifier_contact(entreprise_id, nom, email, sauf_id=None):
     """Contrôles communs à l'ajout et à la modification d'un contact.
     Renvoie "" si tout va bien, sinon le message d'erreur."""
     if nom == "" or email == "":
         return "Le nom et le mail sont obligatoires."
     if not FORME_EMAIL.match(email):
         return f"« {email} » n'est pas une adresse mail valide."
-    deja = connexion.execute(
-        """SELECT id FROM contacts_entreprise
-           WHERE entreprise_id=? AND lower(email)=lower(?) AND actif=1 AND id<>?""",
-        (entreprise_id, email, sauf_id or 0)).fetchone()
-    if deja is not None:
-        return f"Le contact {email} existe déjà."
+    for contact in get_contacts(entreprise_id):
+        if contact["email"].lower() == email.lower() and contact["id"] != sauf_id:
+            return f"Le contact {email} existe déjà."
     return ""
 
 
@@ -1123,31 +793,23 @@ def add_contact(entreprise_id, nom, email, civ="M.", telephone=""):
     doublon de mail dans l'entreprise). Renvoie (True, id) ou (False, message)."""
     nom = (nom or "").strip()
     email = (email or "").strip()
-    connexion = conn()
-    erreur = _verifier_contact(connexion, entreprise_id, nom, email)
+    erreur = _verifier_contact(entreprise_id, nom, email)
     if erreur:
-        connexion.close()
         return False, erreur
-    curseur = connexion.execute(
-        """INSERT INTO contacts_entreprise(entreprise_id, civ, nom, email, telephone, actif)
-           VALUES(?,?,?,?,?,1)""",
-        (entreprise_id, civ or "M.", nom, email, (telephone or "").strip()))
-    nouvel_id = curseur.lastrowid
-    connexion.commit()
-    connexion.close()
-    return True, nouvel_id
+    return True, donnees.ajouter("contacts_entreprise", {
+        "entreprise_id": entreprise_id, "civ": civ or "M.", "nom": nom, "email": email,
+        "telephone": (telephone or "").strip(), "actif": 1})
 
 
-def _copier_contact_dans_lots(connexion, contact_id):
+def _copier_contact_dans_lots(contact_id):
     """Recopie civilité, nom, mail et téléphone du contact dans les lots dont il
     est le chargé d'affaires (bordereau, relances)."""
-    contact = connexion.execute("SELECT * FROM contacts_entreprise WHERE id=?", (contact_id,)).fetchone()
+    contact = donnees.un("contacts_entreprise", contact_id)
     if contact is None:
         return
-    connexion.execute(
-        """UPDATE lots SET contact_civ=?, contact_nom=?, contact_email=?, contact_tel=?
-           WHERE contact_id=?""",
-        (contact["civ"] or "M.", contact["nom"], contact["email"], contact["telephone"] or "", contact_id))
+    donnees.changer_tous("lots", {"contact_id": contact_id}, {
+        "contact_civ": contact["civ"] or "M.", "contact_nom": contact["nom"],
+        "contact_email": contact["email"], "contact_tel": contact["telephone"] or ""})
 
 
 def update_contact(contact_id, nom, email, civ="M.", telephone=""):
@@ -1155,42 +817,31 @@ def update_contact(contact_id, nom, email, civ="M.", telephone=""):
     Renvoie (True, "") ou (False, message)."""
     nom = (nom or "").strip()
     email = (email or "").strip()
-    connexion = conn()
-    contact = connexion.execute("SELECT entreprise_id FROM contacts_entreprise WHERE id=?",
-                                (contact_id,)).fetchone()
+    contact = donnees.un("contacts_entreprise", contact_id)
     if contact is None:
-        connexion.close()
         return False, "Contact introuvable."
-    erreur = _verifier_contact(connexion, contact["entreprise_id"], nom, email, sauf_id=contact_id)
+    erreur = _verifier_contact(contact["entreprise_id"], nom, email, sauf_id=contact_id)
     if erreur:
-        connexion.close()
         return False, erreur
-    connexion.execute(
-        "UPDATE contacts_entreprise SET civ=?, nom=?, email=?, telephone=? WHERE id=?",
-        (civ or "M.", nom, email, (telephone or "").strip(), contact_id))
-    _copier_contact_dans_lots(connexion, contact_id)
-    connexion.commit()
-    connexion.close()
+    donnees.changer("contacts_entreprise", contact_id, {
+        "civ": civ or "M.", "nom": nom, "email": email, "telephone": (telephone or "").strip()})
+    _copier_contact_dans_lots(contact_id)
     return True, ""
 
 
-def _vider_contact_lot(connexion, lot_id):
+def _vider_contact_lot(lot_id):
     """Le lot n'a plus de chargé d'affaires (à désigner)."""
-    connexion.execute(
-        """UPDATE lots SET contact_id=NULL, contact_nom='', contact_email='', contact_tel=''
-           WHERE id=?""", (lot_id,))
+    donnees.changer("lots", lot_id, {"contact_id": None, "contact_nom": "", "contact_email": "",
+                                     "contact_tel": ""})
 
 
 def retirer_contact(contact_id):
     """Retire un chargé d'affaires de la liste. Il n'est pas effacé : les envois
     qu'il a faits gardent son nom et son mail. Les lots dont il était le chargé
     d'affaires en attendent un nouveau."""
-    connexion = conn()
-    connexion.execute("UPDATE contacts_entreprise SET actif=0 WHERE id=?", (contact_id,))
-    for lot in connexion.execute("SELECT id FROM lots WHERE contact_id=?", (contact_id,)).fetchall():
-        _vider_contact_lot(connexion, lot["id"])
-    connexion.commit()
-    connexion.close()
+    donnees.changer("contacts_entreprise", contact_id, {"actif": 0})
+    for lot in donnees.tous("lots", {"contact_id": contact_id}):
+        _vider_contact_lot(lot["id"])
 
 
 def set_lot_contact(lot_id, contact_id):
@@ -1198,23 +849,17 @@ def set_lot_contact(lot_id, contact_id):
     appartenir à l'entreprise titulaire du lot. Appelé depuis la Plateforme visa partenaires ou depuis
     l'Administration : la dernière modification l'emporte.
     Renvoie (True, "") ou (False, message)."""
-    connexion = conn()
-    lot = connexion.execute("SELECT entreprise_id FROM lots WHERE id=?", (lot_id,)).fetchone()
+    lot = get_lot(lot_id)
     if lot is None:
-        connexion.close()
         return False, "Lot introuvable."
     if contact_id is None:
-        _vider_contact_lot(connexion, lot_id)
+        _vider_contact_lot(lot_id)
     else:
-        contact = connexion.execute(
-            "SELECT entreprise_id, actif FROM contacts_entreprise WHERE id=?", (contact_id,)).fetchone()
+        contact = donnees.un("contacts_entreprise", contact_id)
         if contact is None or not contact["actif"] or contact["entreprise_id"] != lot["entreprise_id"]:
-            connexion.close()
             return False, "Ce contact n'appartient pas à l'entreprise titulaire du lot."
-        connexion.execute("UPDATE lots SET contact_id=? WHERE id=?", (contact_id, lot_id))
-        _copier_contact_dans_lots(connexion, contact_id)
-    connexion.commit()
-    connexion.close()
+        donnees.changer("lots", lot_id, {"contact_id": contact_id})
+        _copier_contact_dans_lots(contact_id)
     return True, ""
 
 
@@ -1228,14 +873,13 @@ def nom_avec_civilite(contact):
 
 def get_contact_lot(lot_id):
     """Chargé d'affaires (actif) d'un lot : {id, civ, nom, email, telephone}, ou None."""
-    connexion = conn()
-    ligne = connexion.execute(
-        """SELECT c.* FROM lots l JOIN contacts_entreprise c ON c.id = l.contact_id
-           WHERE l.id=? AND c.actif=1""", (lot_id,)).fetchone()
-    connexion.close()
-    if ligne is None:
+    lot = get_lot(lot_id)
+    if lot is None or not lot["contact_id"]:
         return None
-    return dict(ligne)
+    contact = donnees.un("contacts_entreprise", lot["contact_id"])
+    if contact is None or not contact["actif"]:
+        return None
+    return contact
 
 
 # ============================================================================
@@ -1243,31 +887,9 @@ def get_contact_lot(lot_id):
 # ============================================================================
 
 def get_trames():
-    """Renvoie toutes les trames, avec leurs listes décodées :
-    docs (liste de textes), controles (liste de {n}), keywords (liste)."""
-    connexion = conn()
-    lignes = connexion.execute("SELECT * FROM trames ORDER BY nom").fetchall()
-    connexion.close()
-    resultat = []
-    for ligne in lignes:
-        trame = dict(ligne)
-        trame["docs"] = json.loads(trame["docs"] or "[]")
-        # Les contrôles peuvent être d'ancien format (simples textes ou avec un
-        # niveau majeur/mineur) : on ne garde que le libellé.
-        controles_propres = []
-        for element in json.loads(trame["controles"] or "[]"):
-            if isinstance(element, dict):
-                controles_propres.append({"n": element.get("n", "")})
-            else:
-                controles_propres.append({"n": element})
-        trame["controles"] = controles_propres
-        # La colonne keywords peut être absente sur de vieilles bases.
-        if "keywords" in trame.keys() and trame["keywords"]:
-            trame["keywords"] = json.loads(trame["keywords"])
-        else:
-            trame["keywords"] = []
-        resultat.append(trame)
-    return resultat
+    """Renvoie toutes les trames, triées par nom : docs (liste de textes),
+    controles (liste de {n}), keywords (liste)."""
+    return donnees.tous("trames", tri="nom")
 
 
 def trame_names():
@@ -1280,47 +902,35 @@ def trame_names():
 
 def get_trame_by_nom(nom):
     """Renvoie la trame portant ce nom, ou None si elle n'existe pas."""
-    for trame in get_trames():
-        if trame["nom"] == nom:
-            return trame
-    return None
+    if not nom:
+        return None
+    return donnees.premier("trames", {"nom": nom})
 
 
 def add_trame(nom):
     """Crée une trame vide (l'utilisateur la remplit ensuite dans l'interface).
     Si le nom est déjà pris, un numéro est ajouté. Renvoie le nom retenu."""
-    connexion = conn()
     nom_libre = nom
     numero = 2
-    while connexion.execute("SELECT 1 FROM trames WHERE nom=?", (nom_libre,)).fetchone():
+    while donnees.existe("trames", {"nom": nom_libre}):
         nom_libre = f"{nom} {numero}"
         numero = numero + 1
-    connexion.execute(
-        "INSERT INTO trames(nom, docs, controles, keywords) VALUES(?, '[]', '[]', '[]')", (nom_libre,))
-    connexion.commit()
-    connexion.close()
+    donnees.ajouter("trames", {"nom": nom_libre})
     return nom_libre
 
 
 def duplicate_trame(trame_id):
     """Duplique une trame ("Nom (copie)", "Nom (copie 2)"...)."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM trames WHERE id=?", (trame_id,)).fetchone()
-    if ligne:
-        nouveau_nom = ligne["nom"] + " (copie)"
-        numero = 2
-        while connexion.execute("SELECT 1 FROM trames WHERE nom=?", (nouveau_nom,)).fetchone():
-            nouveau_nom = f"{ligne['nom']} (copie {numero})"
-            numero = numero + 1
-        if "keywords" in ligne.keys():
-            mots_cles = ligne["keywords"]
-        else:
-            mots_cles = "[]"
-        connexion.execute(
-            "INSERT INTO trames(nom, docs, controles, keywords) VALUES(?,?,?,?)",
-            (nouveau_nom, ligne["docs"], ligne["controles"], mots_cles))
-    connexion.commit()
-    connexion.close()
+    trame = donnees.un("trames", trame_id)
+    if trame is None:
+        return
+    nouveau_nom = trame["nom"] + " (copie)"
+    numero = 2
+    while donnees.existe("trames", {"nom": nouveau_nom}):
+        nouveau_nom = f"{trame['nom']} (copie {numero})"
+        numero = numero + 1
+    donnees.ajouter("trames", {"nom": nouveau_nom, "docs": trame["docs"],
+                               "controles": trame["controles"], "keywords": trame["keywords"]})
 
 
 def save_trame(trame_id, nom, docs, controles, keywords=None):
@@ -1329,48 +939,32 @@ def save_trame(trame_id, nom, docs, controles, keywords=None):
     qui utilisaient l'ancien nom. Les trames système ne se renomment pas.
     Renvoie (True, "") ou (False, message)."""
     nom = (nom or "").strip()
-    connexion = conn()
-    ligne = connexion.execute("SELECT nom FROM trames WHERE id=?", (trame_id,)).fetchone()
-    if ligne is None:
-        connexion.close()
+    trame = donnees.un("trames", trame_id)
+    if trame is None:
         return False, "Trame introuvable."
-    ancien_nom = ligne["nom"]
+    ancien_nom = trame["nom"]
     if nom == "":
-        connexion.close()
         return False, "Le nom de la trame ne peut pas être vide."
     if ancien_nom in TRAMES_SYSTEME and nom != ancien_nom:
-        connexion.close()
         return False, f"La trame « {ancien_nom} » est utilisée par l'application et ne peut pas être renommée."
-    if nom != ancien_nom and connexion.execute(
-            "SELECT 1 FROM trames WHERE nom=?", (nom,)).fetchone():
-        connexion.close()
+    if nom != ancien_nom and donnees.existe("trames", {"nom": nom}):
         return False, f"Une trame s'appelle déjà « {nom} »."
-    connexion.execute(
-        "UPDATE trames SET nom=?, docs=?, controles=?, keywords=? WHERE id=?",
-        (nom,
-         json.dumps(docs, ensure_ascii=False),
-         json.dumps(controles, ensure_ascii=False),
-         json.dumps(keywords or [], ensure_ascii=False),
-         trame_id))
+    donnees.changer("trames", trame_id, {"nom": nom, "docs": list(docs),
+                                         "controles": list(controles),
+                                         "keywords": list(keywords or [])})
     if nom != ancien_nom:
-        connexion.execute("UPDATE positions SET famille=? WHERE famille=?", (nom, ancien_nom))
-        connexion.execute("UPDATE assoc SET trame=? WHERE trame=?", (nom, ancien_nom))
-    connexion.commit()
-    connexion.close()
+        donnees.changer_tous("positions", {"famille": ancien_nom}, {"famille": nom})
+        donnees.changer_tous("assoc", {"trame": ancien_nom}, {"trame": nom})
     return True, ""
 
 
 def delete_trame(trame_id):
     """Supprime une trame (sauf trame système). Les positions déjà créées
     conservent leurs listes. Renvoie (True, "") ou (False, message)."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT nom FROM trames WHERE id=?", (trame_id,)).fetchone()
-    if ligne and ligne["nom"] in TRAMES_SYSTEME:
-        connexion.close()
-        return False, f"La trame « {ligne['nom']} » est utilisée par l'application et ne peut pas être supprimée."
-    connexion.execute("DELETE FROM trames WHERE id=?", (trame_id,))
-    connexion.commit()
-    connexion.close()
+    trame = donnees.un("trames", trame_id)
+    if trame and trame["nom"] in TRAMES_SYSTEME:
+        return False, f"La trame « {trame['nom']} » est utilisée par l'application et ne peut pas être supprimée."
+    donnees.supprimer("trames", trame_id)
     return True, ""
 
 
@@ -1381,18 +975,16 @@ def delete_trame(trame_id):
 # de la cellule (Alt+Entrée dans Excel). Les colonnes suivantes (aide) sont ignorées.
 # Onglet lu : « Trames » s'il existe, sinon le premier.
 
-def _inserer_trame(curseur, nom, docs, controles, mots_cles):
+def _inserer_trame(nom, docs, controles, mots_cles):
     """Ajoute une trame (si son nom n'existe pas déjà). docs, controles et
     mots_cles sont des listes de textes."""
+    if donnees.existe("trames", {"nom": nom}):
+        return
     points = []
     for libelle in controles:
         points.append({"n": libelle})
-    curseur.execute(
-        "INSERT OR IGNORE INTO trames(nom, docs, controles, keywords) VALUES(?,?,?,?)",
-        (nom,
-         json.dumps(docs, ensure_ascii=False),
-         json.dumps(points, ensure_ascii=False),
-         json.dumps(mots_cles, ensure_ascii=False)))
+    donnees.ajouter("trames", {"nom": nom, "docs": list(docs), "controles": points,
+                               "keywords": list(mots_cles)})
 
 
 def _elements_cellule(valeur):
@@ -1454,18 +1046,15 @@ def remplacer_trames(trames):
     Une liste vide ne supprime rien. Renvoie le nombre de trames installées."""
     if not trames:
         return 0
-    connexion = conn()
-    curseur = connexion.cursor()
-    marques = ",".join("?" for _ in TRAMES_SYSTEME)
-    curseur.execute(f"DELETE FROM trames WHERE nom NOT IN ({marques})", TRAMES_SYSTEME)
+    for trame in donnees.tous("trames"):
+        if trame["nom"] not in TRAMES_SYSTEME:
+            donnees.supprimer("trames", trame["id"])
     nombre = 0
     for trame in trames:
         if trame["nom"] in TRAMES_SYSTEME:
             continue
-        _inserer_trame(curseur, trame["nom"], trame["docs"], trame["ctrl"], trame["kw"])
+        _inserer_trame(trame["nom"], trame["docs"], trame["ctrl"], trame["kw"])
         nombre = nombre + 1
-    connexion.commit()
-    connexion.close()
     return nombre
 
 
@@ -1482,107 +1071,60 @@ def _controles_depuis_trame(trame_obj):
     return controles
 
 
+def _position_depuis_fiche(fiche):
+    """Fiche de la base -> position pour l'interface : "att" (pièces attendues
+    [{n, s, d}]) et "ctrl" (points de contrôle [{n, v, so, c}])."""
+    position = dict(fiche)
+    pieces = position.pop("attendus")
+    for piece in pieces:
+        ancien_statut = piece.get("s")
+        piece["s"] = STATUT_MIGRATION.get(ancien_statut, ancien_statut)
+    position["att"] = pieces
+    position["ctrl"] = position.pop("controles")
+    return position
+
+
 def get_positions(projet, lot_id=None, archive=0):
-    """Renvoie les positions d'un projet (et d'un lot si précisé).
+    """Renvoie les positions d'un projet (et d'un lot si précisé), dans l'ordre.
     - archive=0 (défaut) : les positions ACTIVES, sur lesquelles on travaille.
     - archive=1 : les copies "Anciens visas".
-    Chaque position est un dictionnaire ; les champs JSON sont décodés :
+    Chaque position est un dictionnaire avec :
       "att"  : liste des pièces attendues   [{n, s, d}, ...]
       "ctrl" : liste des points de contrôle [{n, v, so, c}, ...]"""
-    connexion = conn()
+    filtre = {"projet": projet, "archive": int(archive)}
     if lot_id:
-        lignes = connexion.execute(
-            """SELECT * FROM positions
-               WHERE projet=? AND lot_id=? AND IFNULL(archive,0)=?
-               ORDER BY ordre, id""",
-            (projet, lot_id, archive)).fetchall()
-    else:
-        lignes = connexion.execute(
-            """SELECT * FROM positions
-               WHERE projet=? AND IFNULL(archive,0)=?
-               ORDER BY ordre, id""",
-            (projet, archive)).fetchall()
-    connexion.close()
-
+        filtre["lot_id"] = lot_id
     resultat = []
-    for ligne in lignes:
-        position = dict(ligne)
-
-        # --- Décodage des pièces attendues + migration des anciens statuts ---
-        # .pop(clé, None) : on retire la version texte du dictionnaire et on la
-        # remplace par la version décodée.
-        pieces = json.loads(position.pop("attendus", None) or "[]")
-        for piece in pieces:
-            ancien_statut = piece.get("s")
-            piece["s"] = STATUT_MIGRATION.get(ancien_statut, ancien_statut)
-        position["att"] = pieces
-
-        # --- Décodage des points de contrôle (avec migration d'anciens formats) ---
-        # Un seul type de point de contrôle : l'ancien niveau majeur/mineur est ignoré.
-        controles_propres = []
-        for element in json.loads(position.pop("controles", None) or "[]"):
-            if isinstance(element, dict):
-                # Ancien format : {"n", "s" ("Conforme"...), "c"} -> conversion.
-                verifie = element.get("v")
-                if verifie is None:
-                    if element.get("s") == "Conforme":
-                        verifie = 1
-                    else:
-                        verifie = 0
-                controles_propres.append({
-                    "n": element.get("n", ""),
-                    "v": int(verifie),
-                    "so": int(element.get("so", 0)),
-                    "c": element.get("c", ""),
-                })
-            else:
-                # Très ancien format : simple texte.
-                controles_propres.append({"n": element, "v": 0, "so": 0, "c": ""})
-        position["ctrl"] = controles_propres
-
-        resultat.append(position)
+    for fiche in donnees.tous("positions", filtre, tri=("ordre", "id")):
+        resultat.append(_position_depuis_fiche(fiche))
     return resultat
 
 
 def get_position(position_id):
     """Renvoie une position (dictionnaire décodé) à partir de son identifiant."""
-    connexion = conn()
-    ligne = connexion.execute(
-        "SELECT projet, lot_id, archive FROM positions WHERE id=?", (position_id,)).fetchone()
-    connexion.close()
-    if ligne is None:
+    fiche = donnees.un("positions", position_id)
+    if fiche is None:
         return None
-    for position in get_positions(ligne["projet"], ligne["lot_id"], int(ligne["archive"] or 0)):
-        if position["id"] == position_id:
-            return position
-    return None
+    return _position_depuis_fiche(fiche)
 
 
 def save_position(position):
-    """Enregistre TOUS les champs modifiables d'une position."""
-    connexion = conn()
-    connexion.execute(
-        """UPDATE positions SET
-             pos=?, des=?, ptype=?, famille=?, marque=?, typeprop=?,
-             avis=?, relance=?, datevisa=?, intitule=?, rem=?,
-             attendus=?, export=?, rem_histo=?, controles=?,
-             marque_moe=?, type_moe=?, mt_verrou=?
-           WHERE id=?""",
-        (position["pos"], position["des"], position["ptype"], position["famille"],
-         position.get("marque") or "", position.get("typeprop") or "",
-         position["avis"], int(position["relance"]),
-         position.get("datevisa") or "", position.get("intitule") or "",
-         position.get("rem") or "",
-         json.dumps(position["att"], ensure_ascii=False),
-         int(position.get("export", 1)),
-         position.get("rem_histo") or "",
-         json.dumps(position.get("ctrl") or [], ensure_ascii=False),
-         position.get("marque_moe") or "",
-         position.get("type_moe") or "",
-         int(position.get("mt_verrou") or 0),
-         position["id"]))
-    connexion.commit()
-    connexion.close()
+    """Enregistre TOUS les champs modifiables d'une position (seuls ceux qui
+    ont changé sont écrits dans la base)."""
+    donnees.changer("positions", position["id"], {
+        "pos": position["pos"], "des": position["des"], "ptype": position["ptype"],
+        "famille": position["famille"],
+        "marque": position.get("marque") or "", "typeprop": position.get("typeprop") or "",
+        "avis": position["avis"], "relance": int(position["relance"]),
+        "datevisa": position.get("datevisa") or "", "intitule": position.get("intitule") or "",
+        "rem": position.get("rem") or "",
+        "attendus": position["att"],
+        "export": int(position.get("export", 1)),
+        "rem_histo": position.get("rem_histo") or "",
+        "controles": position.get("ctrl") or [],
+        "marque_moe": position.get("marque_moe") or "",
+        "type_moe": position.get("type_moe") or "",
+        "mt_verrou": int(position.get("mt_verrou") or 0)})
 
 
 def add_position(projet, lot_id, pos, des, trame, ordre=999, default_export=1,
@@ -1601,60 +1143,36 @@ def add_position(projet, lot_id, pos, des, trame, ordre=999, default_export=1,
     for nom_doc in trame_obj["docs"]:
         pieces.append({"n": nom_doc, "s": "Manquant", "d": ""})
 
-    connexion = conn()
-    curseur = connexion.execute(
-        """INSERT INTO positions(projet, lot_id, ordre, pos, des, ptype, famille,
-             marque, typeprop, avis, relance, datevisa, intitule, rem,
-             attendus, export, controles, marque_moe, type_moe, mt_verrou, archive)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""",
-        (projet, lot_id, ordre, pos, des, type_of(trame), trame,
-         "", "", "MQ", 1, "", "", "",
-         json.dumps(pieces, ensure_ascii=False), int(default_export),
-         json.dumps(_controles_depuis_trame(trame_obj), ensure_ascii=False),
-         marque_moe or "", type_moe or "", int(mt_verrou)))
-    nouvel_id = curseur.lastrowid
-    connexion.commit()
-    connexion.close()
-    return nouvel_id
+    return donnees.ajouter("positions", {
+        "projet": projet, "lot_id": lot_id, "ordre": ordre, "pos": pos, "des": des,
+        "ptype": type_of(trame), "famille": trame, "avis": "MQ", "relance": 1,
+        "attendus": pieces, "export": int(default_export),
+        "controles": _controles_depuis_trame(trame_obj),
+        "marque_moe": marque_moe or "", "type_moe": type_moe or "",
+        "mt_verrou": int(mt_verrou), "archive": 0})
 
 
 def delete_position(position_id):
     """Supprime une position, ses références de fichiers et ses rappels
     (le contenu des fichiers reste stocké : aucune destruction de pièce)."""
-    connexion = conn()
-    connexion.execute("DELETE FROM positions WHERE id=?", (position_id,))
-    connexion.execute("DELETE FROM fichiers WHERE position_id=?", (position_id,))
-    connexion.execute("DELETE FROM rappels_sb WHERE position_id=?", (position_id,))
-    connexion.commit()
-    connexion.close()
+    donnees.supprimer("positions", position_id)
+    donnees.supprimer_tous("fichiers", {"position_id": position_id})
+    donnees.supprimer_tous("rappels_sb", {"position_id": position_id})
 
 
 def set_relance_bulk(projet, lot_id, liste_avis=None, valeur=1):
     """Coche (valeur=1) ou décoche (0) la case "Relance" en masse.
     - liste_avis : ex. ["MQ","REF"] pour ne toucher que ces avis ;
       None = toutes les positions du lot."""
-    connexion = conn()
+    filtre = {"projet": projet, "lot_id": lot_id}
     if liste_avis:
-        marqueurs = ",".join("?" * len(liste_avis))
-        connexion.execute(
-            f"UPDATE positions SET relance=? WHERE projet=? AND lot_id=? AND avis IN ({marqueurs})",
-            [valeur, projet, lot_id] + liste_avis)
-    else:
-        connexion.execute(
-            "UPDATE positions SET relance=? WHERE projet=? AND lot_id=?",
-            (valeur, projet, lot_id))
-    connexion.commit()
-    connexion.close()
+        filtre["avis"] = donnees.Dans(liste_avis)
+    donnees.changer_tous("positions", filtre, {"relance": int(valeur)})
 
 
 def set_export_bulk(projet, lot_id, valeur=1):
     """Coche/décoche la case "Export" (bordereau) sur toutes les positions du lot."""
-    connexion = conn()
-    connexion.execute(
-        "UPDATE positions SET export=? WHERE projet=? AND lot_id=?",
-        (int(valeur), projet, lot_id))
-    connexion.commit()
-    connexion.close()
+    donnees.changer_tous("positions", {"projet": projet, "lot_id": lot_id}, {"export": int(valeur)})
 
 
 def archive_position(position_id):
@@ -1665,42 +1183,26 @@ def archive_position(position_id):
     La copie retient le bordereau du visa archivé (visa_bordereau_id) s'il a
     été émis : son n° s'affiche dans « Anciens visas ».
     Renvoie l'identifiant de la copie (ou None si la position n'existe pas)."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM positions WHERE id=?", (position_id,)).fetchone()
-    if ligne is None:
-        connexion.close()
+    source = donnees.un("positions", position_id)
+    if source is None:
         return None
-    source = dict(ligne)
-    bordereau = _visa_emis(connexion, position_id, source["lot_id"])
-    bordereau_id = bordereau["id"] if bordereau else None
-    curseur = connexion.cursor()
-    curseur.execute(
-        """INSERT INTO positions(projet, lot_id, ordre, pos, des, ptype, famille,
-             marque, typeprop, avis, relance, datevisa, intitule, rem,
-             attendus, export, archive, rem_histo, controles,
-             marque_moe, type_moe, mt_verrou, visa_bordereau_id, origine_id)
-           VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,0,1,?,?,?,?,?,?,?)""",
-        (source["projet"], source["lot_id"], source["ordre"], source["pos"], source["des"],
-         source["ptype"], source["famille"],
-         source.get("marque") or "", source.get("typeprop") or "",
-         source["avis"],
-         source.get("datevisa") or "", source.get("intitule") or "",
-         source.get("rem") or "", source["attendus"],
-         source.get("rem_histo") or "", source.get("controles") or "[]",
-         source.get("marque_moe") or "", source.get("type_moe") or "",
-         int(source.get("mt_verrou") or 0), bordereau_id, position_id))
-    copie_id = curseur.lastrowid
-    for fichier in connexion.execute(
-            "SELECT * FROM fichiers WHERE position_id=?", (position_id,)).fetchall():
-        curseur.execute(
-            """INSERT INTO fichiers(position_id, attendu, nom, chemin, version,
-                                    courant, date_upload, taille, contenu_id)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (copie_id, fichier["attendu"], fichier["nom"], fichier["chemin"],
-             fichier["version"], fichier["courant"], fichier["date_upload"],
-             fichier["taille"], fichier["contenu_id"]))
-    connexion.commit()
-    connexion.close()
+    bordereau = _visa_emis(position_id, source["lot_id"])
+    copie = {}
+    for champ in ("projet", "lot_id", "ordre", "pos", "des", "ptype", "famille", "marque",
+                  "typeprop", "avis", "datevisa", "intitule", "rem", "attendus", "rem_histo",
+                  "controles", "marque_moe", "type_moe", "mt_verrou"):
+        copie[champ] = source[champ]
+    copie["relance"] = 0
+    copie["export"] = 0
+    copie["archive"] = 1
+    copie["visa_bordereau_id"] = bordereau["id"] if bordereau else None
+    copie["origine_id"] = position_id
+    copie_id = donnees.ajouter("positions", copie)
+    for fichier in donnees.tous("fichiers", {"position_id": position_id}, tri="id"):
+        champs = dict(fichier)
+        del champs["id"]
+        champs["position_id"] = copie_id
+        donnees.ajouter("fichiers", champs)
     return copie_id
 
 
@@ -1719,15 +1221,18 @@ def _norm(texte):
     return resultat
 
 
+ASSOC_MAX = 500   # validations de trame gardées pour l'apprentissage
+
+
 def record_assoc(designation, nom_trame):
     """Mémorise une validation de trame (apprentissage). La prochaine fois
     qu'une désignation SIMILAIRE apparaîtra, cette trame sera proposée."""
-    connexion = conn()
-    connexion.execute(
-        "INSERT INTO assoc(des, trame, date) VALUES(?,?,?)",
-        (_norm(designation), nom_trame, dt.date.today().isoformat()))
-    connexion.commit()
-    connexion.close()
+    donnees.ajouter("assoc", {"des": _norm(designation), "trame": nom_trame,
+                              "date": dt.date.today().isoformat()})
+    # Seules les 500 dernières validations servent : les plus anciennes sont retirées.
+    validations = donnees.tous("assoc", tri="id")
+    for ancienne in validations[:-ASSOC_MAX]:
+        donnees.supprimer("assoc", ancienne["id"])
 
 
 def suggest_trame(designation):
@@ -1739,10 +1244,8 @@ def suggest_trame(designation):
     designation_normalisee = _norm(designation)
 
     # --- Étape 1 : recherche dans l'historique des validations ---
-    connexion = conn()
-    historique = connexion.execute(
-        "SELECT des, trame FROM assoc ORDER BY id DESC LIMIT 500").fetchall()
-    connexion.close()
+    historique = donnees.tous("assoc", tri="id")
+    historique.reverse()          # la plus récente d'abord
     noms_existants = set(trame_names())
     meilleure_trame_historique = None
     meilleur_score_historique = 0.0
@@ -1820,41 +1323,26 @@ def apply_trame(position, nom_trame):
 #  9. RELANCES TITULAIRE (journal, fréquence, mail groupé)
 # ============================================================================
 
-def log_relance(projet, lot_id, niveau, references):
+def log_relance(projet, lot_id, niveau, references, date=None):
     """Ajoute une entrée au journal des relances (appelée quand le brouillon
     .eml est généré). 'references' = liste des positions relancées."""
-    connexion = conn()
-    connexion.execute(
-        """INSERT INTO relances(projet, lot_id, date, niveau, nb_positions, positions)
-           VALUES(?,?,?,?,?,?)""",
-        (projet, lot_id, dt.date.today().isoformat(), niveau,
-         len(references), json.dumps(references, ensure_ascii=False)))
-    connexion.commit()
-    connexion.close()
+    donnees.ajouter("relances", {"projet": projet, "lot_id": lot_id,
+                                 "date": date or dt.date.today().isoformat(), "niveau": niveau,
+                                 "nb_positions": len(references), "positions": list(references)})
 
 
 def get_relances(projet, lot_id):
     """Renvoie le journal des relances d'un lot, la plus récente en premier."""
-    connexion = conn()
-    lignes = connexion.execute(
-        "SELECT * FROM relances WHERE projet=? AND lot_id=? ORDER BY date DESC, id DESC",
-        (projet, lot_id)).fetchall()
-    connexion.close()
-    resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
-    return resultat
+    relances = donnees.tous("relances", {"projet": projet, "lot_id": lot_id}, tri=("date", "id"))
+    relances.reverse()
+    return relances
 
 
 def update_last_relance_date(lot_id, date_iso):
     """Corrige la date de la DERNIÈRE relance du lot (éditable au dashboard)."""
-    connexion = conn()
-    connexion.execute(
-        """UPDATE relances SET date=? WHERE id=(
-             SELECT id FROM relances WHERE lot_id=? ORDER BY date DESC, id DESC LIMIT 1)""",
-        (date_iso, lot_id))
-    connexion.commit()
-    connexion.close()
+    relances = donnees.tous("relances", {"lot_id": lot_id}, tri=("date", "id"))
+    if relances:
+        donnees.changer("relances", relances[-1]["id"], {"date": date_iso})
 
 
 def positions_a_relancer(positions):
@@ -2030,40 +1518,26 @@ def ouvrir_rappel_sb(projet, lot, position_id, noms_fichiers, date_depot=None):
     Renvoie l'identifiant du rappel."""
     if date_depot is None:
         date_depot = dt.date.today().isoformat()
-    connexion = conn()
-    existant = connexion.execute(
-        "SELECT id, fichiers FROM rappels_sb WHERE position_id=? AND cloture=0",
-        (position_id,)).fetchone()
+    existant = donnees.premier("rappels_sb", {"position_id": position_id, "cloture": 0})
     if existant:
-        deja = json.loads(existant["fichiers"] or "[]")
+        deja = list(existant["fichiers"])
         for nom in noms_fichiers:
             if nom not in deja:
                 deja.append(nom)
-        connexion.execute("UPDATE rappels_sb SET fichiers=? WHERE id=?",
-                          (json.dumps(deja, ensure_ascii=False), existant["id"]))
-        rappel_id = existant["id"]
-    else:
-        delai = int(lot.get("delai_visa_sb") or DELAI_VISA_SB)
-        echeance = calendrier.ajouter_jours_ouvres(dt.date.fromisoformat(date_depot), delai)
-        curseur = connexion.execute(
-            """INSERT INTO rappels_sb(projet, lot_id, position_id, date_depot, echeance,
-                                      fichiers, cloture)
-               VALUES(?,?,?,?,?,?,0)""",
-            (projet, lot["id"], position_id, date_depot, echeance.isoformat(),
-             json.dumps(list(noms_fichiers), ensure_ascii=False)))
-        rappel_id = curseur.lastrowid
-    connexion.commit()
-    connexion.close()
-    return rappel_id
+        donnees.changer("rappels_sb", existant["id"], {"fichiers": deja})
+        return existant["id"]
+    delai = int(lot.get("delai_visa_sb") or DELAI_VISA_SB)
+    echeance = calendrier.ajouter_jours_ouvres(dt.date.fromisoformat(date_depot), delai)
+    return donnees.ajouter("rappels_sb", {
+        "projet": projet, "lot_id": lot["id"], "position_id": position_id,
+        "date_depot": date_depot, "echeance": echeance.isoformat(),
+        "fichiers": list(noms_fichiers), "cloture": 0})
 
 
-def cloturer_rappel_sb(rappel_id):
+def cloturer_rappel_sb(rappel_id, date_cloture=None):
     """Clôture d'un rappel : le document a été visé (voir aussi emettre_bordereau)."""
-    connexion = conn()
-    connexion.execute("UPDATE rappels_sb SET cloture=1, date_cloture=? WHERE id=?",
-                      (dt.date.today().isoformat(), rappel_id))
-    connexion.commit()
-    connexion.close()
+    donnees.changer("rappels_sb", rappel_id, {"cloture": 1,
+                                              "date_cloture": date_cloture or dt.date.today().isoformat()})
 
 
 def rappel_ouvert(position_id):
@@ -2073,53 +1547,68 @@ def rappel_ouvert(position_id):
     return None
 
 
-def _rappels_avant_transfert(connexion, projet=None, lot_id=None, position_id=None):
+def _rappels_avant_transfert(projet=None, lot_id=None, position_id=None):
     """Rappels des lignes de dépôt qui attendent leur transfert : échéance = date
     d'envoi + délai du lot. Rien n'est enregistré : une ligne refusée disparaît.
     Une position n'a qu'un rappel : si elle en a déjà un ouvert, il est gardé, et
     entre deux envois en attente c'est le plus ancien qui compte."""
-    conditions = ["dl.statut=?"]
-    valeurs = [LIGNE_TRANSMISE]
+    filtre_depots = {}
     if projet:
-        conditions.append("d.projet=?")
-        valeurs.append(projet)
+        filtre_depots["projet"] = projet
     if lot_id:
-        conditions.append("d.lot_id=?")
-        valeurs.append(lot_id)
+        filtre_depots["lot_id"] = lot_id
+    depots_par_id = {}
+    for depot in donnees.tous("depots", filtre_depots):
+        depots_par_id[depot["id"]] = depot
+    if not depots_par_id:
+        return []
+    filtre_lignes = {"statut": LIGNE_TRANSMISE, "depot_id": donnees.Dans(list(depots_par_id))}
     if position_id:
-        conditions.append("dl.position_id=?")
-        valeurs.append(position_id)
-    filtre = " AND ".join(conditions)
-    lignes = connexion.execute(
-        f"""SELECT dl.id AS ligne_id, dl.position_id, dl.libre_type, dl.libre_pos, dl.libre_des,
-                   d.projet, d.lot_id, d.date_envoi, l.delai_visa_sb,
-                   p.pos AS pos, p.des AS des, p.ptype AS ptype, p.archive AS archive
-            FROM depot_lignes dl
-            JOIN depots d ON d.id = dl.depot_id
-            JOIN lots l ON l.id = d.lot_id
-            LEFT JOIN positions p ON p.id = dl.position_id
-            WHERE {filtre} ORDER BY d.date_envoi, dl.id""", valeurs).fetchall()
-    positions_vues = set()
-    for ligne in connexion.execute("SELECT position_id FROM rappels_sb WHERE cloture=0").fetchall():
-        positions_vues.add(ligne["position_id"])
-    rappels = []
+        filtre_lignes["position_id"] = position_id
+    lignes = donnees.tous("depot_lignes", filtre_lignes)
+    for ligne in lignes:
+        ligne["date_envoi"] = depots_par_id[ligne["depot_id"]]["date_envoi"]
+        ligne["lot_id"] = depots_par_id[ligne["depot_id"]]["lot_id"]
+        ligne["projet"] = depots_par_id[ligne["depot_id"]]["projet"]
+    lignes.sort(key=lambda ligne: (ligne["date_envoi"], ligne["id"]))
+    # Positions concernées (pour la référence et la désignation).
+    ids_positions = []
     for ligne in lignes:
         if ligne["position_id"]:
+            ids_positions.append(ligne["position_id"])
+    positions_par_id = {}
+    for position in donnees.tous("positions", {"id": donnees.Dans(ids_positions)}):
+        positions_par_id[position["id"]] = position
+    positions_vues = set()
+    for rappel in donnees.tous("rappels_sb", {"cloture": 0}):
+        positions_vues.add(rappel["position_id"])
+    rappels = []
+    delais_des_lots = {}
+    for ligne in lignes:
+        if ligne["lot_id"] not in delais_des_lots:
+            lot = get_lot(ligne["lot_id"])
+            delais_des_lots[ligne["lot_id"]] = lot["delai_visa_sb"] if lot else None
+        if delais_des_lots[ligne["lot_id"]] is None:
+            continue   # lot supprimé
+        position = None
+        if ligne["position_id"]:
+            position = positions_par_id.get(ligne["position_id"])
             # Position supprimée ou archivée : seule la page Dépôts reçus peut encore traiter la ligne.
-            if ligne["des"] is None or ligne["archive"] or ligne["position_id"] in positions_vues:
+            if position is None or position["archive"] or ligne["position_id"] in positions_vues:
                 continue
             positions_vues.add(ligne["position_id"])
         date_depot = ligne["date_envoi"][:10]
-        delai = int(ligne["delai_visa_sb"] or DELAI_VISA_SB)
+        delai = int(delais_des_lots[ligne["lot_id"]] or DELAI_VISA_SB)
         echeance = calendrier.ajouter_jours_ouvres(dt.date.fromisoformat(date_depot), delai)
         noms_fichiers = []
-        for fichier in _fichiers_ligne_depot(connexion, ligne["ligne_id"]):
+        for fichier in _fichiers_ligne_depot(ligne["id"]):
             noms_fichiers.append(fichier["nom"])
         rappel = {"id": None, "projet": ligne["projet"], "lot_id": ligne["lot_id"],
                   "position_id": ligne["position_id"], "date_depot": date_depot,
                   "echeance": echeance.isoformat(), "fichiers": noms_fichiers,
                   "cloture": 0, "date_cloture": None, "avant_transfert": True,
-                  "pos": ligne["pos"], "des": ligne["des"], "ptype": ligne["ptype"]}
+                  "pos": position["pos"] if position else "", "des": position["des"] if position else "",
+                  "ptype": position["ptype"] if position else ""}
         if not ligne["position_id"]:
             # Document non prévu : référence et désignation saisies par l'entreprise.
             rappel["pos"] = ligne["libre_pos"] or ""
@@ -2137,36 +1626,31 @@ def get_rappels_sb(projet=None, lot_id=None, position_id=None, ouverts_seulement
       "avant_transfert": True si le dépôt attend encore son transfert (voir
                          _rappels_avant_transfert ; position_id vide si le
                          document n'était pas prévu)."""
-    conditions = []
-    valeurs = []
+    filtre = {}
     if ouverts_seulement:
-        conditions.append("r.cloture=0")
+        filtre["cloture"] = 0
     if projet:
-        conditions.append("r.projet=?")
-        valeurs.append(projet)
+        filtre["projet"] = projet
     if lot_id:
-        conditions.append("r.lot_id=?")
-        valeurs.append(lot_id)
+        filtre["lot_id"] = lot_id
     if position_id:
-        conditions.append("r.position_id=?")
-        valeurs.append(position_id)
-    filtre = ""
-    if conditions:
-        filtre = "WHERE " + " AND ".join(conditions)
-    connexion = conn()
-    lignes = connexion.execute(
-        f"""SELECT r.*, p.pos AS pos, p.des AS des, p.ptype AS ptype
-            FROM rappels_sb r LEFT JOIN positions p ON p.id = r.position_id
-            {filtre} ORDER BY r.echeance, r.id""", valeurs).fetchall()
-    rappels = []
-    for ligne in lignes:
-        rappel = dict(ligne)
-        rappel["fichiers"] = json.loads(rappel["fichiers"] or "[]")
+        filtre["position_id"] = position_id
+    rappels = donnees.tous("rappels_sb", filtre, tri=("echeance", "id"))
+    # Référence, désignation et type de la position de chaque rappel.
+    ids_positions = []
+    for rappel in rappels:
+        ids_positions.append(rappel["position_id"])
+    positions_par_id = {}
+    for position in donnees.tous("positions", {"id": donnees.Dans(ids_positions)}):
+        positions_par_id[position["id"]] = position
+    for rappel in rappels:
+        position = positions_par_id.get(rappel["position_id"])
+        rappel["pos"] = position["pos"] if position else None
+        rappel["des"] = position["des"] if position else None
+        rappel["ptype"] = position["ptype"] if position else None
         rappel["avant_transfert"] = False
-        rappels.append(rappel)
-    rappels.extend(_rappels_avant_transfert(connexion, projet, lot_id, position_id))
+    rappels.extend(_rappels_avant_transfert(projet, lot_id, position_id))
     rappels.sort(key=lambda rappel: rappel["echeance"])   # ordre conservé à échéance égale
-    connexion.close()
     aujourd_hui = dt.date.today()
     resultat = []
     for rappel in rappels:
@@ -2267,14 +1751,10 @@ def _san_file(nom_fichier):
 
 def next_version(position_id, nom_fichier):
     """Numéro de version suivant pour un même nom de fichier sur une position."""
-    connexion = conn()
-    ligne = connexion.execute(
-        "SELECT MAX(version) FROM fichiers WHERE position_id=? AND nom=?",
-        (position_id, nom_fichier)).fetchone()
-    connexion.close()
-    version_max = ligne[0]
-    if version_max is None:
-        version_max = 0
+    version_max = 0
+    for fichier in donnees.tous("fichiers", {"position_id": position_id, "nom": nom_fichier}):
+        if fichier["indice"] > version_max:
+            version_max = fichier["indice"]
     return version_max + 1
 
 
@@ -2285,26 +1765,29 @@ def save_fichier(projet, lot, position, nom_original, contenu, attendu=None,
       2. journalise le fichier en base (avec numéro de version) ;
       3. ouvre (ou complète) le rappel de visa côté Solares Bauen.
     'attendu' = texte JSON de la liste des attendus rattachés (ou None).
-    Renvoie un dictionnaire : {ok, version, nom, rappel_id}."""
+    Renvoie un dictionnaire : {ok, version, nom, rappel_id}, ou {ok: False,
+    nom, message} si le serveur de fichiers a refusé le fichier."""
     nom_propre = _san_file(nom_original)
     version = next_version(position["id"], nom_propre)
     if date_depot is None:
         date_depot = dt.date.today().isoformat()
-    connexion = conn()
-    reference = stockage.enregistrer(connexion, contenu)
-    # La notion de "courant" reste en base pour l'historique interne.
-    connexion.execute(
-        "UPDATE fichiers SET courant=0 WHERE position_id=? AND nom=?",
-        (position["id"], nom_propre))
-    connexion.execute(
-        """INSERT INTO fichiers(position_id, attendu, nom, chemin, version,
-                                courant, date_upload, taille, contenu_id)
-           VALUES(?,?,?,'',?,1,?,?,?)""",
-        (position["id"], attendu, nom_propre, version, date_depot, len(contenu), reference))
-    connexion.commit()
-    connexion.close()
+    try:
+        reference = stockage.enregistrer(contenu, nom_propre, (projet["code"], "documents"))
+    except stockage.ErreurStockage as erreur:
+        return {"ok": False, "nom": nom_propre, "message": str(erreur)}
+    _ajouter_version_fichier(position["id"], attendu, nom_propre, version, date_depot,
+                             len(contenu), reference)
     rappel_id = ouvrir_rappel_sb(projet["code"], lot, position["id"], [nom_propre], date_depot)
     return {"ok": True, "version": version, "nom": nom_propre, "rappel_id": rappel_id}
+
+
+def _ajouter_version_fichier(position_id, attendu, nom, version, date_upload, taille, reference):
+    """Inscrit un fichier (déjà rangé par stockage.py) dans les Documents d'une
+    position ; ses versions précédentes ne sont plus « courantes »."""
+    donnees.changer_tous("fichiers", {"position_id": position_id, "nom": nom}, {"courant": 0})
+    donnees.ajouter("fichiers", {"position_id": position_id, "attendu": attendu or "", "nom": nom,
+                                 "indice": version, "courant": 1, "date_upload": date_upload,
+                                 "taille": taille, "contenu_id": reference})
 
 
 def marquer_a_verifier(position, noms_attendus=None, date_reception=None):
@@ -2325,42 +1808,24 @@ def marquer_a_verifier(position, noms_attendus=None, date_reception=None):
 
 
 def get_fichiers(position_id):
-    """Liste les fichiers d'une position (les plus récents d'abord)."""
-    connexion = conn()
-    lignes = connexion.execute(
-        "SELECT * FROM fichiers WHERE position_id=? ORDER BY nom, version DESC",
-        (position_id,)).fetchall()
-    connexion.close()
-    resultat = []
-    for ligne in lignes:
-        resultat.append(dict(ligne))
-    return resultat
+    """Liste les fichiers d'une position (par nom, la version la plus récente d'abord)."""
+    fichiers = donnees.tous("fichiers", {"position_id": position_id})
+    for fichier in fichiers:
+        fichier["version"] = fichier["indice"]
+    fichiers.sort(key=lambda fichier: (fichier["nom"], -fichier["version"]))
+    return fichiers
 
 
 def delete_fichier(fichier_id):
     """Retire un fichier de la liste (son contenu reste stocké : on ne
     détruit jamais une pièce depuis l'application)."""
-    connexion = conn()
-    connexion.execute("DELETE FROM fichiers WHERE id=?", (fichier_id,))
-    connexion.commit()
-    connexion.close()
+    donnees.supprimer("fichiers", fichier_id)
 
 
 def read_fichier(fichier):
-    """Renvoie le contenu (octets) d'un fichier de la liste, ou None s'il est
-    introuvable. Les dépôts antérieurs à la v7 sont relus sur le disque."""
+    """Renvoie le contenu (octets) d'un fichier de la liste, ou None s'il est introuvable."""
     if fichier.get("contenu_id"):
-        connexion = conn()
-        contenu = stockage.lire(connexion, fichier["contenu_id"])
-        connexion.close()
-        return contenu
-    chemin = fichier.get("chemin") or ""
-    if chemin:
-        try:
-            with open(chemin, "rb") as flux:
-                return flux.read()
-        except OSError:
-            return None
+        return stockage.lire(fichier["contenu_id"])
     return None
 
 
@@ -3125,73 +2590,74 @@ def format_numero(numero):
 def prochain_numero(lot_id):
     """Numéro du prochain bordereau d'un lot : celui du dernier bordereau émis
     (chronologiquement) + 1, ou 1 s'il n'y en a aucun."""
-    connexion = conn()
-    ligne = connexion.execute(
-        "SELECT numero FROM bordereaux WHERE lot_id=? ORDER BY date DESC, id DESC LIMIT 1",
-        (lot_id,)).fetchone()
-    connexion.close()
-    if ligne is None:
+    bordereaux = donnees.tous("bordereaux", {"lot_id": lot_id}, tri=("date", "id"))
+    if not bordereaux:
         return 1
-    return int(ligne["numero"]) + 1
+    return int(bordereaux[-1]["numero"]) + 1
 
 
-def emettre_bordereau(projet, lot, positions, signataire=None):
+def emettre_bordereau(projet, lot, positions, signataire=None, date=None):
     """Émet un bordereau : numéro suivant du lot + photo du contenu.
     Seules les positions cochées « Au bordereau » y figurent ; leurs rappels de visa
-    SB sont clos (plus de bouton « Marquer comme visé »).
+    SB sont clos.
+    La photo complète (JSON) est rangée sur Bifrost par stockage.py ; chaque
+    position du bordereau devient un « visa » dans la base (avis, observations,
+    produit proposé). Lève stockage.ErreurStockage si la photo n'a pas pu être rangée.
     Renvoie le bordereau (dictionnaire, voir get_bordereau)."""
     if signataire is None:
         signataire = interlocuteur(projet)
+    if date is None:
+        date = dt.datetime.now().isoformat(timespec="seconds")
     exportees = []
     for position in positions:
         if position.get("export", 1):
             exportees.append(position)
-    photo = {"projet": projet, "lot": lot, "signataire": signataire, "positions": exportees}
     numero = prochain_numero(lot["id"])
-    connexion = conn()
-    curseur = connexion.execute(
-        "INSERT INTO bordereaux(projet, lot_id, numero, date, contenu) VALUES(?,?,?,?,?)",
-        (projet["code"], lot["id"], numero, dt.datetime.now().isoformat(timespec="seconds"),
-         json.dumps(photo, ensure_ascii=False)))
-    bordereau_id = curseur.lastrowid
-    # Le visa part chez l'entreprise (Plateforme visa partenaires) : les rappels « à viser par SB
-    # avant le… » des positions du bordereau sont clos.
+    photo = {"projet": projet, "lot": lot, "signataire": signataire, "positions": exportees}
+    texte = json.dumps(photo, ensure_ascii=False, default=str).encode("utf-8")
+    reference = stockage.enregistrer(texte, f"bordereau_{numero:02d}.json",
+                                     (projet["code"], "bordereaux"))
+    bordereau_id = donnees.ajouter("bordereaux", {
+        "projet": projet["code"], "lot_id": lot["id"], "numero": numero, "date": date,
+        "photo": reference, "nb_positions": len(exportees)})
     for position in exportees:
+        donnees.ajouter("visas", {
+            "bordereau_id": bordereau_id, "projet": projet["code"], "lot_id": lot["id"],
+            "position_id": position.get("id"), "pos": (position.get("pos") or "").strip(),
+            "avis": position.get("avis") or "", "rem": position.get("rem") or "",
+            "marque": position.get("marque") or "", "typeprop": position.get("typeprop") or ""})
+        # Le visa part chez l'entreprise : le rappel « à viser par SB avant le… » est clos.
         if position.get("id"):
-            connexion.execute(
-                "UPDATE rappels_sb SET cloture=1, date_cloture=? WHERE position_id=? AND cloture=0",
-                (dt.date.today().isoformat(), position["id"]))
-    connexion.commit()
-    connexion.close()
+            for rappel in donnees.tous("rappels_sb", {"position_id": position["id"], "cloture": 0}):
+                cloturer_rappel_sb(rappel["id"])
     return get_bordereau(bordereau_id)
 
 
-def _bordereau_depuis_ligne(ligne):
-    bordereau = dict(ligne)
-    bordereau["contenu"] = json.loads(bordereau["contenu"] or "{}")
+def _bordereau_depuis_fiche(fiche):
+    bordereau = dict(fiche)
     bordereau["libelle"] = format_numero(bordereau["numero"])
     return bordereau
 
 
 def get_bordereau(bordereau_id):
-    """Un bordereau émis : {id, projet, lot_id, numero, libelle, date, contenu}."""
-    connexion = conn()
-    ligne = connexion.execute("SELECT * FROM bordereaux WHERE id=?", (bordereau_id,)).fetchone()
-    connexion.close()
-    if ligne is None:
+    """Un bordereau émis : {id, projet, lot_id, numero, libelle, date, nb_positions,
+    contenu} ; contenu = photo relue sur Bifrost (projet, lot, signataire, positions)."""
+    fiche = donnees.un("bordereaux", bordereau_id)
+    if fiche is None:
         return None
-    return _bordereau_depuis_ligne(ligne)
+    bordereau = _bordereau_depuis_fiche(fiche)
+    texte = stockage.lire(fiche["photo"])
+    bordereau["contenu"] = json.loads(texte.decode("utf-8")) if texte else {}
+    return bordereau
 
 
 def get_bordereaux(lot_id):
-    """Bordereaux émis d'un lot, le plus récent en premier."""
-    connexion = conn()
-    lignes = connexion.execute(
-        "SELECT * FROM bordereaux WHERE lot_id=? ORDER BY date DESC, id DESC", (lot_id,)).fetchall()
-    connexion.close()
+    """Bordereaux émis d'un lot, le plus récent en premier (sans leur photo :
+    nb_positions = nombre de positions du bordereau)."""
     resultat = []
-    for ligne in lignes:
-        resultat.append(_bordereau_depuis_ligne(ligne))
+    for fiche in donnees.tous("bordereaux", {"lot_id": lot_id}, tri=("date", "id")):
+        resultat.append(_bordereau_depuis_fiche(fiche))
+    resultat.reverse()
     return resultat
 
 
@@ -3204,27 +2670,20 @@ def set_numero_bordereau(bordereau_id, numero):
         return False, "Le numéro doit être un nombre entier."
     if numero < 1:
         return False, "Le numéro doit être supérieur ou égal à 1."
-    connexion = conn()
-    ligne = connexion.execute("SELECT lot_id FROM bordereaux WHERE id=?", (bordereau_id,)).fetchone()
-    if ligne is None:
-        connexion.close()
+    fiche = donnees.un("bordereaux", bordereau_id)
+    if fiche is None:
         return False, "Bordereau introuvable."
-    if connexion.execute("SELECT 1 FROM bordereaux WHERE lot_id=? AND numero=? AND id<>?",
-                         (ligne["lot_id"], numero, bordereau_id)).fetchone():
-        connexion.close()
-        return False, f"Le numéro {format_numero(numero)} est déjà utilisé dans ce lot."
-    connexion.execute("UPDATE bordereaux SET numero=? WHERE id=?", (numero, bordereau_id))
-    connexion.commit()
-    connexion.close()
+    for autre in donnees.tous("bordereaux", {"lot_id": fiche["lot_id"], "numero": numero}):
+        if autre["id"] != bordereau_id:
+            return False, f"Le numéro {format_numero(numero)} est déjà utilisé dans ce lot."
+    donnees.changer("bordereaux", bordereau_id, {"numero": numero})
     return True, ""
 
 
 def delete_bordereau(bordereau_id):
-    """Supprime un bordereau du registre."""
-    connexion = conn()
-    connexion.execute("DELETE FROM bordereaux WHERE id=?", (bordereau_id,))
-    connexion.commit()
-    connexion.close()
+    """Supprime un bordereau du registre (et ses visas ; la photo reste sur Bifrost)."""
+    donnees.supprimer_tous("visas", {"bordereau_id": bordereau_id})
+    donnees.supprimer("bordereaux", bordereau_id)
 
 
 def export_bordereau(bordereau, gabarit):
@@ -3234,6 +2693,97 @@ def export_bordereau(bordereau, gabarit):
     lot = dict(contenu["lot"])
     lot["visa_no"] = format_numero(bordereau["numero"])
     return export_visa(contenu["projet"], lot, contenu["positions"], gabarit, contenu["signataire"])
+
+
+# ============================================================================
+#  14b. ARCHIVAGE SUR BIFROST (page Administration, administrateur seulement)
+# ----------------------------------------------------------------------------
+#  La base MongoDB a un budget de 20 Mo pour toute la vie de l'outil. Deux
+#  ménages, lancés par l'administrateur :
+#    - un projet archivé depuis plus de 2 ans part sur Bifrost : positions,
+#      références de fichiers, rappels, relances et dépôts du portail vont dans
+#      un fichier d'archive. Restent dans la base : le projet, ses lots, ses
+#      bordereaux et le résumé de chaque visa émis (table « visas ») ;
+#    - l'historique des modifications de plus d'un an part sur Bifrost.
+#  Les documents eux-mêmes sont déjà sur Bifrost et n'en bougent pas.
+# ============================================================================
+
+ARCHIVAGE_PROJET_APRES_JOURS = 2 * 365
+ARCHIVAGE_HISTORIQUE_APRES_JOURS = 365
+BUDGET_BASE = 20 * 1024 * 1024   # 20 Mo
+
+
+def projets_a_archiver(aujourd_hui=None):
+    """Projets archivés depuis plus de 2 ans dont le contenu est encore dans la base."""
+    if aujourd_hui is None:
+        aujourd_hui = dt.date.today()
+    limite = (aujourd_hui - dt.timedelta(days=ARCHIVAGE_PROJET_APRES_JOURS)).isoformat()
+    resultat = []
+    for projet in donnees.tous("projets", {"archive": 1}, tri="code"):
+        if projet["archive_bifrost"]:
+            continue   # déjà parti
+        if projet["date_archive"] and projet["date_archive"] <= limite:
+            resultat.append(projet)
+    return resultat
+
+
+def _fiches_du_projet_a_archiver(code):
+    """Identifiants des fiches d'un projet qui partent dans l'archive."""
+    identifiants = []
+    for position in donnees.tous("positions", {"projet": code}):
+        identifiants.append(position["id"])
+        for fichier in donnees.tous("fichiers", {"position_id": position["id"]}):
+            identifiants.append(fichier["id"])
+    for table in ("rappels_sb", "relances"):
+        for fiche in donnees.tous(table, {"projet": code}):
+            identifiants.append(fiche["id"])
+    for depot in donnees.tous("depots", {"projet": code}):
+        identifiants.append(depot["id"])
+        for ligne in donnees.tous("depot_lignes", {"depot_id": depot["id"]}):
+            identifiants.append(ligne["id"])
+            for fichier in donnees.tous("depot_fichiers", {"depot_ligne_id": ligne["id"]}):
+                identifiants.append(fichier["id"])
+    return identifiants
+
+
+def archiver_projet(code, fs):
+    """Envoie sur Bifrost le contenu d'un projet archivé depuis plus de 2 ans
+    (voir l'en-tête de la section). fs : client du NAS.
+    Renvoie (True, nombre de fiches archivées) ou (False, message)."""
+    projet = get_projet(code)
+    if projet is None:
+        return False, "Projet introuvable."
+    codes_a_archiver = []
+    for candidat in projets_a_archiver():
+        codes_a_archiver.append(candidat["code"])
+    if code not in codes_a_archiver:
+        return False, "Ce projet n'est pas archivé depuis plus de 2 ans."
+    identifiants = _fiches_du_projet_a_archiver(code)
+    nom = f"projet_{_san(code, 60)}_{dt.datetime.now():%Y-%m-%d_%H%M%S}.jsonl.gz"
+    chemin = donnees.archiver_fiches(identifiants, fs, nom)
+    donnees.changer("projets", projet["id"], {"archive_bifrost": chemin or "(rien à archiver)"})
+    return True, len(identifiants)
+
+
+def archiver_historique(fs):
+    """Envoie sur Bifrost l'historique des modifications de plus d'un an.
+    Renvoie le chemin de l'archive, ou None s'il n'y avait rien."""
+    return donnees.archiver_historique(fs, ARCHIVAGE_HISTORIQUE_APRES_JOURS)
+
+
+def place_occupee():
+    """Place de la base pour la page Administration : {octets, part (0 à 1),
+    documents, par_table: {table: nombre de fiches}} ; octets et part valent
+    None si le serveur ne donne pas la taille."""
+    taille = donnees.taille()
+    par_table = {}
+    for table in donnees.TABLES:
+        par_table[table] = donnees.compter(table)
+    if taille is None:
+        return {"octets": None, "part": None, "documents": None, "par_table": par_table}
+    octets = taille["donnees"] + taille["index"]
+    return {"octets": octets, "part": octets / BUDGET_BASE, "documents": taille["documents"],
+            "par_table": par_table}
 
 
 # ============================================================================
@@ -3273,41 +2823,34 @@ def db_visas():
     « proposés » = proposition de l'entreprise (celle du bordereau).
       - "Nb relances"        : occurrences de la position dans le journal ;
       - "Nb itérations visa" : nombre de copies archivées (cycles de visa)."""
-    connexion = conn()
 
     # --- Dictionnaires de correspondance (une seule lecture par table) ---
     chefs_par_code = {}
-    for ligne in connexion.execute("SELECT * FROM chefs").fetchall():
-        chefs_par_code[ligne["code"]] = ligne["nom"]
+    for chef in donnees.tous("chefs"):
+        chefs_par_code[chef["code"]] = chef["nom"]
     projets_par_code = {}
-    for ligne in connexion.execute("SELECT * FROM projets").fetchall():
-        projets_par_code[ligne["code"]] = dict(ligne)
+    for projet in donnees.tous("projets"):
+        projets_par_code[projet["code"]] = projet
     lots_par_id = {}
-    for ligne in connexion.execute("SELECT * FROM lots").fetchall():
-        lots_par_id[ligne["id"]] = dict(ligne)
+    for lot in donnees.tous("lots"):
+        lots_par_id[lot["id"]] = lot
 
     # --- Comptage des relances par (lot, référence de position) ---
     relances_par_position = {}
-    for ligne in connexion.execute("SELECT lot_id, positions FROM relances").fetchall():
-        try:
-            references = json.loads(ligne["positions"] or "[]")
-        except (ValueError, TypeError):
-            references = []
-        for reference in references:
-            cle = (ligne["lot_id"], str(reference))
+    for relance in donnees.tous("relances"):
+        for reference in relance["positions"]:
+            cle = (relance["lot_id"], str(reference))
             relances_par_position[cle] = relances_par_position.get(cle, 0) + 1
 
     # --- Comptage des itérations de visa (copies archivées par position) ---
     iterations_par_position = {}
-    for ligne in connexion.execute(
-            "SELECT lot_id, pos FROM positions WHERE IFNULL(archive,0)=1").fetchall():
+    for ligne in donnees.tous("positions", {"archive": 1}):
         cle = (ligne["lot_id"], (ligne["pos"] or "").strip())
         iterations_par_position[cle] = iterations_par_position.get(cle, 0) + 1
 
     # --- Construction des lignes du tableau (une par position active CCTP) ---
     resultat = []
-    positions_actives = connexion.execute(
-        "SELECT * FROM positions WHERE IFNULL(archive,0)=0 ORDER BY projet, ordre, id").fetchall()
+    positions_actives = donnees.tous("positions", {"archive": 0}, tri=("projet", "ordre", "id"))
     for position in positions_actives:
         reference = (position["pos"] or "").strip()
         if reference == "":
@@ -3338,7 +2881,6 @@ def db_visas():
             "Commentaire": position["rem"] or "",
             "Projet archivé": projet_archive,
         })
-    connexion.close()
     return resultat
 
 
@@ -3352,20 +2894,19 @@ def delais_de_visa():
     Chaque élément : {projet, lot_id, position_id, chef (code), chef_nom,
     equipe (nom, "" sans équipe), date_depot, date_visa, mois ("2026-10"),
     echeance, delai (jours ouvrés), dans_le_delai (visé au plus tard à l'échéance)}."""
-    connexion = conn()
     equipes_par_id = {}
-    for ligne in connexion.execute("SELECT id, nom FROM teams").fetchall():
-        equipes_par_id[ligne["id"]] = ligne["nom"]
+    for equipe in donnees.tous("teams"):
+        equipes_par_id[equipe["id"]] = equipe["nom"]
     chefs_par_code = {}
-    for ligne in connexion.execute("SELECT code, nom, team_id FROM chefs").fetchall():
-        chefs_par_code[ligne["code"]] = dict(ligne)
+    for chef in donnees.tous("chefs"):
+        chefs_par_code[chef["code"]] = chef
     chef_par_projet = {}
-    for ligne in connexion.execute("SELECT code, chef FROM projets").fetchall():
-        chef_par_projet[ligne["code"]] = ligne["chef"]
-    rappels = connexion.execute(
-        """SELECT * FROM rappels_sb WHERE cloture=1 AND IFNULL(date_cloture,'')<>''
-           ORDER BY date_cloture, id""").fetchall()
-    connexion.close()
+    for projet in donnees.tous("projets"):
+        chef_par_projet[projet["code"]] = projet["chef"]
+    rappels = []
+    for rappel in donnees.tous("rappels_sb", {"cloture": 1}, tri=("date_cloture", "id")):
+        if rappel["date_cloture"]:
+            rappels.append(rappel)
 
     resultat = []
     for rappel in rappels:
@@ -3560,52 +3101,63 @@ def extraire_pages(contenu, texte_pages):
 
 # ---------- État miroir d'une position ----------
 
-def _dernier_bordereau_position(connexion, position_id, lot_id):
-    """Dernier bordereau émis du lot qui contient cette position :
+def _dernier_bordereau_position(position_id):
+    """Dernier bordereau émis qui contient cette position :
     {id, date, libelle, avis, observations}, ou None."""
-    for ligne in connexion.execute(
-            "SELECT * FROM bordereaux WHERE lot_id=? ORDER BY date DESC, id DESC",
-            (lot_id,)).fetchall():
-        photo = json.loads(ligne["contenu"] or "{}")
-        for position in photo.get("positions", []):
-            if position.get("id") == position_id:
-                return {"id": ligne["id"], "date": ligne["date"],
-                        "libelle": format_numero(ligne["numero"]),
-                        "avis": position.get("avis") or "",
-                        "observations": position.get("rem") or ""}
+    dernier = None
+    for visa in donnees.tous("visas", {"position_id": position_id}):
+        bordereau = donnees.un("bordereaux", visa["bordereau_id"])
+        if bordereau is None:
+            continue
+        if dernier is None or (bordereau["date"], bordereau["id"]) > (dernier["date"], dernier["id"]):
+            dernier = {"id": bordereau["id"], "date": bordereau["date"],
+                       "libelle": format_numero(bordereau["numero"]),
+                       "avis": visa["avis"], "observations": visa["rem"]}
+    return dernier
+
+
+def _lignes_depot_position(position_id, statut=None):
+    """Lignes de dépôt d'une position (éventuellement d'un statut donné), la plus
+    récente d'abord, avec la date d'envoi et le chargé d'affaires de l'envoi."""
+    filtre = {"position_id": position_id}
+    if statut:
+        filtre["statut"] = statut
+    lignes = donnees.tous("depot_lignes", filtre)
+    resultat = []
+    for ligne in lignes:
+        depot = donnees.un("depots", ligne["depot_id"])
+        if depot is None:
+            continue
+        ligne["date_envoi"] = depot["date_envoi"]
+        ligne["contact_nom"] = depot["contact_nom"]
+        ligne["contact_email"] = depot["contact_email"]
+        ligne["lot_id"] = depot["lot_id"]
+        resultat.append(ligne)
+    resultat.sort(key=lambda ligne: (ligne["date_envoi"], ligne["id"]), reverse=True)
+    return resultat
+
+
+def _derniere_ligne_depot(position_id, statut=None):
+    """Ligne de dépôt la plus récente d'une position (éventuellement d'un statut
+    donné), avec la date d'envoi et le chargé d'affaires ; ou None."""
+    lignes = _lignes_depot_position(position_id, statut)
+    if lignes:
+        return lignes[0]
     return None
 
 
-def _derniere_ligne_depot(connexion, position_id, statut=None):
-    """Ligne de dépôt la plus récente d'une position (éventuellement d'un statut
-    donné), avec la date d'envoi et le chargé d'affaires ; ou None."""
-    requete = """SELECT dl.*, d.date_envoi, d.contact_nom, d.contact_email
-                 FROM depot_lignes dl JOIN depots d ON d.id = dl.depot_id
-                 WHERE dl.position_id=?"""
-    valeurs = [position_id]
-    if statut:
-        requete = requete + " AND dl.statut=?"
-        valeurs.append(statut)
-    ligne = connexion.execute(requete + " ORDER BY d.date_envoi DESC, dl.id DESC LIMIT 1",
-                              valeurs).fetchone()
-    if ligne is None:
-        return None
-    return dict(ligne)
-
-
-def _visa_emis(connexion, position_id, lot_id):
+def _visa_emis(position_id, lot_id=None):
     """Le visa actuel de la position a-t-il été émis ? C'est le cas si un
     bordereau la contient ET qu'aucun transfert n'a eu lieu depuis.
     Renvoie le bordereau concerné (voir _dernier_bordereau_position) ou None."""
-    bordereau = _dernier_bordereau_position(connexion, position_id, lot_id)
+    bordereau = _dernier_bordereau_position(position_id)
     if bordereau is None:
         return None
-    transfert = _derniere_ligne_depot(connexion, position_id, LIGNE_TRANSFEREE)
+    transfert = _derniere_ligne_depot(position_id, LIGNE_TRANSFEREE)
     if transfert and (transfert["date_traitement"] or "") > bordereau["date"]:
         return None
     # Ce visa a déjà été archivé (bouton « Nouveau visa ») : le visa actuel est un nouveau.
-    if connexion.execute("SELECT 1 FROM positions WHERE origine_id=? AND visa_bordereau_id=?",
-                         (position_id, bordereau["id"])).fetchone():
+    if donnees.existe("positions", {"origine_id": position_id, "visa_bordereau_id": bordereau["id"]}):
         return None
     return bordereau
 
@@ -3614,10 +3166,7 @@ def visa_actuel(position_id, lot_id):
     """Bordereau du visa actuel d'une position s'il a été émis
     ({id, date, libelle, avis, observations}), sinon None (« Visa en cours »,
     son n° sera attribué à l'émission du prochain bordereau du lot)."""
-    connexion = conn()
-    bordereau = _visa_emis(connexion, position_id, lot_id)
-    connexion.close()
-    return bordereau
+    return _visa_emis(position_id, lot_id)
 
 
 # ---------- produit déjà visé ailleurs ----------
@@ -3686,65 +3235,56 @@ def visas_du_meme_produit(position, limite=PRODUITS_MAX):
     if not _produit_compact(position.get("marque")) or not _produit_compact(position.get("typeprop")):
         return []
     reference = (position.get("pos") or "").strip()
-    connexion = conn()
-    candidats = connexion.execute(
-        """SELECT * FROM positions WHERE id<>? AND IFNULL(marque,'')<>'' AND IFNULL(typeprop,'')<>''""",
-        (position.get("id") or 0,)).fetchall()
+    # Les visas émis (un par position et par bordereau), avec le produit proposé à l'émission.
+    bordereaux_par_id = {}
+    for bordereau in donnees.tous("bordereaux"):
+        bordereaux_par_id[bordereau["id"]] = bordereau
     trouves = {}
-    for candidat in candidats:
-        cle = (candidat["lot_id"], (candidat["pos"] or "").strip())
+    for candidat in donnees.tous("visas", {"avis": donnees.Dans(AVIS_SUR_PRODUIT)}):
+        if candidat["position_id"] == position.get("id"):
+            continue
+        cle = (candidat["lot_id"], candidat["pos"])
         if candidat["lot_id"] == position.get("lot_id") and cle[1] == reference:
             continue   # la position elle-même (ses anciens visas) : pas « ailleurs »
+        bordereau = bordereaux_par_id.get(candidat["bordereau_id"])
+        if bordereau is None:
+            continue
         ressemblance = ressemblance_produit(position.get("marque"), position.get("typeprop"),
                                             candidat["marque"], candidat["typeprop"])
         if not ressemblance:
             continue
-        if candidat["archive"]:
-            # Ancien visa : son bordereau est mémorisé ; avis et remarque sont ceux de la copie.
-            if not candidat["visa_bordereau_id"]:
-                continue
-            ligne = connexion.execute("SELECT * FROM bordereaux WHERE id=?",
-                                      (candidat["visa_bordereau_id"],)).fetchone()
-            if ligne is None:
-                continue
-            date, numero = ligne["date"], format_numero(ligne["numero"])
-            avis, remarque = candidat["avis"] or "", candidat["rem"] or ""
-        else:
-            bordereau = _visa_emis(connexion, candidat["id"], candidat["lot_id"])
-            if bordereau is None:
-                continue   # visa en cours : pas encore émis
-            date, numero = bordereau["date"], bordereau["libelle"]
-            avis, remarque = bordereau["avis"], bordereau["observations"]
-        if avis not in AVIS_SUR_PRODUIT:
-            continue   # MQ ou SO : pas un jugement sur le produit
+        date, numero = bordereau["date"], format_numero(bordereau["numero"])
+        avis, remarque = candidat["avis"], candidat["rem"]
         if cle in trouves and trouves[cle]["date"] >= date[:10]:
             continue   # on garde le visa le plus récent de chaque position
         # Projet, son chef de projet et son équipe : pour joindre le responsable de ce visa.
-        projet = connexion.execute(
-            """SELECT p.nom, c.nom AS chef_nom, t.nom AS equipe FROM projets p
-               LEFT JOIN chefs c ON c.code = p.chef LEFT JOIN teams t ON t.id = c.team_id
-               WHERE p.code=?""", (candidat["projet"],)).fetchone()
-        lot = connexion.execute("SELECT * FROM lots WHERE id=?", (candidat["lot_id"],)).fetchone()
+        projet = get_projet(candidat["projet"])
+        chef = get_chef(projet["chef"]) if projet else None
+        equipe = donnees.un("teams", chef["team_id"]) if chef else None
+        lot = get_lot(candidat["lot_id"])
         trouves[cle] = {"ressemblance": ressemblance, "avis": avis, "remarque": remarque,
                         "date": date[:10], "numero": numero, "projet": candidat["projet"],
                         "projet_nom": projet["nom"] if projet else "",
-                        "lot": libelle_lot(dict(lot)) if lot else "",
+                        "lot": libelle_lot(lot) if lot else "",
                         "marque": candidat["marque"], "type": candidat["typeprop"],
-                        "chef": (projet["chef_nom"] or "") if projet else "",
-                        "equipe": (projet["equipe"] or "") if projet else ""}
-    connexion.close()
+                        "chef": (chef["nom"] or "") if chef else "",
+                        "equipe": (equipe["nom"] or "") if equipe else ""}
     resultat = sorted(trouves.values(), key=lambda visa: visa["date"], reverse=True)
     return resultat[:limite]
 
 
-def _statut_miroir(connexion, position):
+def _statut_miroir(position):
     """État d'une position vu par l'entreprise (voir statut_miroir)."""
-    bordereau = _dernier_bordereau_position(connexion, position["id"], position["lot_id"])
-    derniere = _derniere_ligne_depot(connexion, position["id"])
-    transfert = _derniere_ligne_depot(connexion, position["id"], LIGNE_TRANSFEREE)
-    rappel = connexion.execute(
-        "SELECT date_depot FROM rappels_sb WHERE position_id=? AND cloture=0 ORDER BY id DESC LIMIT 1",
-        (position["id"],)).fetchone()
+    bordereau = _dernier_bordereau_position(position["id"])
+    lignes = _lignes_depot_position(position["id"])
+    derniere = lignes[0] if lignes else None
+    transfert = None
+    for ligne in lignes:
+        if ligne["statut"] == LIGNE_TRANSFEREE:
+            transfert = ligne
+            break
+    rappels_ouverts = donnees.tous("rappels_sb", {"position_id": position["id"], "cloture": 0}, tri="id")
+    rappel = rappels_ouverts[-1] if rappels_ouverts else None
     date_bordereau = bordereau["date"] if bordereau else ""
 
     statut = {"etat": ETAT_A_FOURNIR, "depuis": "", "avis": "", "date_visa": "",
@@ -3792,10 +3332,7 @@ def statut_miroir(position_id):
     position = get_position(position_id)
     if position is None:
         return None
-    connexion = conn()
-    statut = _statut_miroir(connexion, position)
-    connexion.close()
-    return statut
+    return _statut_miroir(position)
 
 
 def peut_deposer(statut):
@@ -3811,10 +3348,8 @@ def get_miroir_lot(lot_id):
     if lot is None:
         return []
     positions = get_positions(lot["projet"], lot_id)
-    connexion = conn()
     for position in positions:
-        position["miroir"] = _statut_miroir(connexion, position)
-    connexion.close()
+        position["miroir"] = _statut_miroir(position)
     return positions
 
 
@@ -3829,6 +3364,14 @@ def _verifier_fichier(nom, contenu):
         return f"« {nom} » est vide."
     if len(contenu) > TAILLE_MAXI_FICHIER:
         return f"« {nom} » dépasse {TAILLE_MAXI_FICHIER // (1024 * 1024)} Mo."
+    # Serveur de fichiers (Bifrost) : il n'accepte qu'une liste de types et une taille maximale.
+    acceptees = stockage.extensions_acceptees()
+    if acceptees is not None and "." + extension_fichier(nom) not in acceptees:
+        liste = ", ".join(sorted(extension.lstrip(".") for extension in acceptees))
+        return f"« {nom} » : type de fichier non accepté (acceptés : {liste})."
+    taille_maxi = stockage.taille_maximale()
+    if taille_maxi is not None and len(contenu) > taille_maxi:
+        return f"« {nom} » dépasse {taille_maxi // (1024 * 1024)} Mo."
     if extension_fichier(nom) == "zip":
         try:
             with zipfile.ZipFile(io.BytesIO(contenu)) as archive:
@@ -4006,17 +3549,33 @@ def enregistrer_envoi(entreprise_id, lot_id, lignes, fichiers_communs=None):
         return False, erreurs
 
     # --- Tout est bon : enregistrement (contenu des fichiers communs stocké une fois) ---
-    connexion = conn()
-    curseur = connexion.execute(
-        """INSERT INTO depots(entreprise_id, projet, lot_id, contact_id, contact_nom,
-                              contact_email, date_envoi) VALUES(?,?,?,?,?,?,?)""",
-        (entreprise_id, projet["code"], lot_id, contact["id"], nom_avec_civilite(contact),
-         contact["email"], _maintenant()))
-    depot_id = curseur.lastrowid
-    references_communes = {}
-    for nom in communs:
-        references_communes[nom] = stockage.enregistrer(connexion, communs[nom]["contenu"])
-    for ligne in lignes:
+    # 1. Fichiers d'abord (sur Bifrost) : si l'un est refusé, rien n'est inscrit en base.
+    dossier = (projet["code"], "depots")
+    try:
+        references_communes = {}
+        for nom in communs:
+            references_communes[nom] = stockage.enregistrer(communs[nom]["contenu"], nom, dossier)
+        references_propres = []
+        for ligne in lignes:
+            references = []
+            for fichier in ligne.get("fichiers") or []:
+                references.append(stockage.enregistrer(fichier["contenu"], fichier["nom"], dossier))
+            references_propres.append(references)
+    except stockage.ErreurStockage as erreur:
+        return False, [str(erreur)]
+    # 2. Puis l'envoi, ses lignes et leurs fichiers dans la base.
+    depot_id = donnees.ajouter("depots", {
+        "entreprise_id": entreprise_id, "projet": projet["code"], "lot_id": lot_id,
+        "contact_id": contact["id"], "contact_nom": nom_avec_civilite(contact),
+        "contact_email": contact["email"], "date_envoi": _maintenant()})
+    _enregistrer_lignes_envoi(depot_id, lignes, communs, references_communes, references_propres)
+    return True, depot_id
+
+
+def _enregistrer_lignes_envoi(depot_id, lignes, communs, references_communes, references_propres):
+    """Lignes et fichiers d'un envoi (voir enregistrer_envoi), dont les contenus
+    sont déjà rangés : references_* = références rendues par stockage.py."""
+    for rang, ligne in enumerate(lignes):
         # La pièce « Autre » est enregistrée sous le libellé saisi par l'entreprise.
         pieces = []
         for piece in ligne.get("pieces") or []:
@@ -4033,44 +3592,31 @@ def enregistrer_envoi(entreprise_id, lot_id, lignes, fichiers_communs=None):
         reference_libre = ""
         if libre.get("type") == LIBRE_CCTP:
             reference_libre = (libre.get("pos") or "").strip()
-        curseur = connexion.execute(
-            """INSERT INTO depot_lignes(depot_id, position_id, pieces, commentaire, statut,
-                                        libre_type, libre_pos, libre_des)
-               VALUES(?,?,?,?,?,?,?,?)""",
-            (depot_id, position_id, json.dumps(pieces, ensure_ascii=False),
-             (ligne.get("commentaire") or "").strip(), LIGNE_TRANSMISE,
-             libre.get("type") or "", reference_libre, (libre.get("des") or "").strip()))
-        ligne_id = curseur.lastrowid
-        for fichier in ligne.get("fichiers") or []:
-            reference = stockage.enregistrer(connexion, fichier["contenu"])
-            connexion.execute(
-                """INSERT INTO depot_fichiers(depot_ligne_id, nom, taille, contenu_id, extrait, commun)
-                   VALUES(?,?,?,?,'',0)""",
-                (ligne_id, _san_file(fichier["nom"]), len(fichier["contenu"]), reference))
+        ligne_id = donnees.ajouter("depot_lignes", {
+            "depot_id": depot_id, "position_id": position_id, "pieces": pieces,
+            "commentaire": (ligne.get("commentaire") or "").strip(), "statut": LIGNE_TRANSMISE,
+            "libre_type": libre.get("type") or "", "libre_pos": reference_libre,
+            "libre_des": (libre.get("des") or "").strip()})
+        for numero, fichier in enumerate(ligne.get("fichiers") or []):
+            donnees.ajouter("depot_fichiers", {
+                "depot_ligne_id": ligne_id, "nom": _san_file(fichier["nom"]),
+                "taille": len(fichier["contenu"]), "contenu_id": references_propres[rang][numero],
+                "commun": 0})
         for extrait in ligne.get("extraits") or []:
             texte = (extrait.get("extrait") or "").strip()
             if extension_fichier(extrait["nom"]) not in ("pdf", "zip"):
                 texte = ""   # Excel, DWG... : transmis en entier
-            connexion.execute(
-                """INSERT INTO depot_fichiers(depot_ligne_id, nom, taille, contenu_id, extrait, commun)
-                   VALUES(?,?,?,?,?,1)""",
-                (ligne_id, _san_file(extrait["nom"]), len(communs[extrait["nom"]]["contenu"]),
-                 references_communes[extrait["nom"]], texte))
-    connexion.commit()
-    connexion.close()
-    return True, depot_id
+            donnees.ajouter("depot_fichiers", {
+                "depot_ligne_id": ligne_id, "nom": _san_file(extrait["nom"]),
+                "taille": len(communs[extrait["nom"]]["contenu"]),
+                "contenu_id": references_communes[extrait["nom"]], "extrait": texte, "commun": 1})
 
 
 # ---------- 2. Page « Dépôts reçus » ----------
 
-def _fichiers_ligne_depot(connexion, ligne_id):
+def _fichiers_ligne_depot(ligne_id):
     """Fichiers d'une ligne de dépôt : propres d'abord, puis extraits du dossier commun."""
-    fichiers = []
-    for fichier in connexion.execute(
-            "SELECT * FROM depot_fichiers WHERE depot_ligne_id=? ORDER BY commun, id",
-            (ligne_id,)).fetchall():
-        fichiers.append(dict(fichier))
-    return fichiers
+    return donnees.tous("depot_fichiers", {"depot_ligne_id": ligne_id}, tri=("commun", "id"))
 
 
 def get_depots_en_attente(chefs=None):
@@ -4082,45 +3628,39 @@ def get_depots_en_attente(chefs=None):
     et lignes : [{id, position (dict), pieces, commentaire, visa_emis, fichiers}]
     où visa_emis = bordereau du visa actuel (qui sera archivé) ou None.
     Soumission libre : position « à créer » (voir _position_de_ligne)."""
-    connexion = conn()
+    lignes_par_depot = {}
+    for ligne in donnees.tous("depot_lignes", {"statut": LIGNE_TRANSMISE}, tri="id"):
+        lignes_par_depot.setdefault(ligne["depot_id"], []).append(ligne)
+    if not lignes_par_depot:
+        return []
     envois = []
-    for ligne_depot in connexion.execute("SELECT * FROM depots ORDER BY date_envoi, id").fetchall():
-        depot = dict(ligne_depot)
-        projet = connexion.execute("SELECT * FROM projets WHERE code=?", (depot["projet"],)).fetchone()
-        lot = connexion.execute("SELECT * FROM lots WHERE id=?", (depot["lot_id"],)).fetchone()
+    for depot in donnees.tous("depots", {"id": donnees.Dans(list(lignes_par_depot))},
+                              tri=("date_envoi", "id")):
+        projet = get_projet(depot["projet"])
+        lot = get_lot(depot["lot_id"])
         if projet is None or lot is None:
             continue
         if chefs is not None and projet["chef"] not in chefs:
             continue
-        lignes = []
-        for ligne in connexion.execute(
-                "SELECT * FROM depot_lignes WHERE depot_id=? AND statut=? ORDER BY id",
-                (depot["id"], LIGNE_TRANSMISE)).fetchall():
-            lignes.append(dict(ligne))
-        if not lignes:
-            continue
-        entreprise = connexion.execute("SELECT nom FROM entreprises WHERE id=?",
-                                       (depot["entreprise_id"],)).fetchone()
+        entreprise = donnees.un("entreprises", depot["entreprise_id"])
         depot["entreprise"] = entreprise["nom"] if entreprise else ""
         depot["projet_nom"] = projet["nom"]
         depot["chef"] = projet["chef"]
-        depot["lot"] = dict(lot)
+        depot["lot"] = lot
         delai = int(lot["delai_visa_sb"] or DELAI_VISA_SB)
         depot["echeance"] = calendrier.ajouter_jours_ouvres(
             dt.date.fromisoformat(depot["date_envoi"][:10]), delai).isoformat()
-        depot["lignes"] = lignes
+        depot["lignes"] = lignes_par_depot[depot["id"]]
         envois.append(depot)
     # Détail de chaque ligne.
     for depot in envois:
         for ligne in depot["lignes"]:
-            ligne["pieces"] = json.loads(ligne["pieces"] or "[]")
             ligne["position"] = _position_de_ligne(ligne)
             if ligne["position_id"]:
-                ligne["visa_emis"] = _visa_emis(connexion, ligne["position_id"], depot["lot_id"])
+                ligne["visa_emis"] = _visa_emis(ligne["position_id"], depot["lot_id"])
             else:
                 ligne["visa_emis"] = None   # soumission libre : pas encore de position
-            ligne["fichiers"] = _fichiers_ligne_depot(connexion, ligne["id"])
-    connexion.close()
+            ligne["fichiers"] = _fichiers_ligne_depot(ligne["id"])
     return envois
 
 
@@ -4134,14 +3674,10 @@ def nb_lignes_en_attente(chefs=None):
 
 def lire_fichier_depot(fichier_id):
     """Contenu d'un fichier déposé : (nom, octets), ou (None, None)."""
-    connexion = conn()
-    fichier = connexion.execute("SELECT * FROM depot_fichiers WHERE id=?", (fichier_id,)).fetchone()
+    fichier = donnees.un("depot_fichiers", fichier_id)
     if fichier is None:
-        connexion.close()
         return None, None
-    contenu = stockage.lire(connexion, fichier["contenu_id"])
-    connexion.close()
-    return fichier["nom"], contenu
+    return fichier["nom"], stockage.lire(fichier["contenu_id"])
 
 
 def _position_pour_ligne_libre(ligne, destination):
@@ -4168,10 +3704,7 @@ def _position_pour_ligne_libre(ligne, destination):
             trame = destination.get("trame") or suggest_trame(ligne["libre_des"])
         position_id = add_position(lot["projet"], lot["id"], reference, ligne["libre_des"], trame)
         nouvelle = True
-    connexion = conn()
-    connexion.execute("UPDATE depot_lignes SET position_id=? WHERE id=?", (position_id, ligne["id"]))
-    connexion.commit()
-    connexion.close()
+    donnees.changer("depot_lignes", ligne["id"], {"position_id": position_id})
     return position_id, nouvelle, ""
 
 
@@ -4194,19 +3727,19 @@ def transferer_lignes(ligne_ids, traite_par="", destinations=None):
         compte_rendu = {"ligne_id": ligne_id, "libelle": "", "archive": False,
                         "bordereau": "", "nb_fichiers": 0, "nouvelle": False, "erreur": ""}
         comptes_rendus.append(compte_rendu)
-        connexion = conn()
-        ligne = connexion.execute(
-            """SELECT dl.*, d.date_envoi, d.lot_id FROM depot_lignes dl
-               JOIN depots d ON d.id = dl.depot_id WHERE dl.id=?""", (ligne_id,)).fetchone()
-        connexion.close()
-        if ligne is None or ligne["statut"] != LIGNE_TRANSMISE:
+        ligne = donnees.un("depot_lignes", ligne_id)
+        depot = donnees.un("depots", ligne["depot_id"]) if ligne else None
+        if depot is not None:
+            ligne["date_envoi"] = depot["date_envoi"]
+            ligne["lot_id"] = depot["lot_id"]
+        if ligne is None or depot is None or ligne["statut"] != LIGNE_TRANSMISE:
             compte_rendu["erreur"] = "Ligne déjà traitée ou introuvable."
             continue
         position_id = ligne["position_id"]
         if not position_id:
             # Soumission libre : nouvelle position, ou position existante choisie par SB.
             destination = (destinations or {}).get(ligne_id)
-            position_id, nouvelle, erreur = _position_pour_ligne_libre(dict(ligne), destination)
+            position_id, nouvelle, erreur = _position_pour_ligne_libre(ligne, destination)
             if erreur:
                 compte_rendu["erreur"] = erreur
                 continue
@@ -4218,12 +3751,10 @@ def transferer_lignes(ligne_ids, traite_par="", destinations=None):
         compte_rendu["libelle"] = _libelle_position(position)
         lot = get_lot(ligne["lot_id"])
         date_reception = ligne["date_envoi"][:10]
-        pieces = json.loads(ligne["pieces"] or "[]")
+        pieces = list(ligne["pieces"])
 
         # 1. Ancien visa émis -> « Anciens visas » (avant d'ajouter les fichiers).
-        connexion = conn()
-        bordereau = _visa_emis(connexion, position["id"], lot["id"])
-        connexion.close()
+        bordereau = _visa_emis(position["id"], lot["id"])
         if bordereau is not None:
             archive_position(position["id"])
             position["datevisa"] = ""
@@ -4231,38 +3762,29 @@ def transferer_lignes(ligne_ids, traite_par="", destinations=None):
             compte_rendu["bordereau"] = bordereau["libelle"]
 
         # 2. Fichiers -> Documents de la position.
-        connexion = conn()
         noms_ajoutes = []
-        for fichier in _fichiers_ligne_depot(connexion, ligne_id):
+        for fichier in _fichiers_ligne_depot(ligne_id):
             nom = fichier["nom"]
             reference = fichier["contenu_id"]
             taille = fichier["taille"]
             if fichier["commun"] and fichier["extrait"] and extension_fichier(nom) == "pdf":
-                extrait, erreur = extraire_pages(stockage.lire(connexion, reference), fichier["extrait"])
+                extrait, erreur = extraire_pages(stockage.lire(reference), fichier["extrait"])
                 if extrait is not None:
                     base = os.path.splitext(nom)[0]
-                    nom = _san_file(f"{base} p.{fichier['extrait'].replace(' ', '')}.pdf")
-                    reference = stockage.enregistrer(connexion, extrait)
-                    taille = len(extrait)
-            derniere_version = connexion.execute(
-                "SELECT MAX(version) FROM fichiers WHERE position_id=? AND nom=?",
-                (position["id"], nom)).fetchone()[0]
-            if derniere_version is None:
-                derniere_version = 0
-            connexion.execute("UPDATE fichiers SET courant=0 WHERE position_id=? AND nom=?",
-                              (position["id"], nom))
-            connexion.execute(
-                """INSERT INTO fichiers(position_id, attendu, nom, chemin, version,
-                                        courant, date_upload, taille, contenu_id)
-                   VALUES(?,?,?,'',?,1,?,?,?)""",
-                (position["id"], json.dumps(pieces, ensure_ascii=False), nom,
-                 derniere_version + 1, date_reception, taille, reference))
+                    nom_extrait = _san_file(f"{base} p.{fichier['extrait'].replace(' ', '')}.pdf")
+                    try:
+                        reference = stockage.enregistrer(extrait, nom_extrait,
+                                                         (position["projet"], "documents"))
+                        nom = nom_extrait
+                        taille = len(extrait)
+                    except stockage.ErreurStockage:
+                        pass   # serveur de fichiers indisponible : le dossier commun est rattaché en entier
+            _ajouter_version_fichier(position["id"], json.dumps(pieces, ensure_ascii=False), nom,
+                                     next_version(position["id"], nom), date_reception, taille, reference)
             noms_ajoutes.append(nom)
-        connexion.execute(
-            "UPDATE depot_lignes SET statut=?, date_traitement=?, traite_par=? WHERE id=?",
-            (LIGNE_TRANSFEREE, _maintenant(), traite_par, ligne_id))
-        connexion.commit()
-        connexion.close()
+        donnees.changer("depot_lignes", ligne_id, {"statut": LIGNE_TRANSFEREE,
+                                                   "date_traitement": _maintenant(),
+                                                   "traite_par": traite_par})
         compte_rendu["nb_fichiers"] = len(noms_ajoutes)
 
         # 3. Pièces « À vérifier » (une pièce « Autre » devient une nouvelle pièce
@@ -4288,16 +3810,15 @@ def refuser_lignes(ligne_ids, motif, traite_par=""):
     motif = (motif or "").strip()
     if motif == "":
         return False, "Le motif du refus est obligatoire."
-    connexion = conn()
     nombre = 0
     for ligne_id in ligne_ids:
-        curseur = connexion.execute(
-            """UPDATE depot_lignes SET statut=?, date_traitement=?, traite_par=?, motif_refus=?
-               WHERE id=? AND statut=?""",
-            (LIGNE_REFUSEE, _maintenant(), traite_par, motif, ligne_id, LIGNE_TRANSMISE))
-        nombre = nombre + curseur.rowcount
-    connexion.commit()
-    connexion.close()
+        ligne = donnees.un("depot_lignes", ligne_id)
+        if ligne is None or ligne["statut"] != LIGNE_TRANSMISE:
+            continue
+        donnees.changer("depot_lignes", ligne_id, {"statut": LIGNE_REFUSEE,
+                                                   "date_traitement": _maintenant(),
+                                                   "traite_par": traite_par, "motif_refus": motif})
+        nombre = nombre + 1
     return True, nombre
 
 
@@ -4307,18 +3828,14 @@ def build_eml_refus(ligne_ids):
     Destinataire : le chargé d'affaires de l'envoi ; personne en copie.
     Pas de formule de politesse ni de signature (comme la relance).
     Les lignes doivent venir du même envoi. Renvoie les octets, ou None."""
-    connexion = conn()
     lignes = []
     for ligne_id in ligne_ids:
-        ligne = connexion.execute("SELECT * FROM depot_lignes WHERE id=?", (ligne_id,)).fetchone()
+        ligne = donnees.un("depot_lignes", ligne_id)
         if ligne is not None:
-            lignes.append(dict(ligne))
+            lignes.append(ligne)
     if not lignes:
-        connexion.close()
         return None
-    depot = dict(connexion.execute("SELECT * FROM depots WHERE id=?",
-                                   (lignes[0]["depot_id"],)).fetchone())
-    connexion.close()
+    depot = donnees.un("depots", lignes[0]["depot_id"])
     projet = get_projet(depot["projet"])
     lot = get_lot(depot["lot_id"])
     libelle = libelle_lot(lot)
@@ -4352,19 +3869,17 @@ def build_eml_refus(ligne_ids):
 
 # ---------- 3. Historique et journal ----------
 
-def _resume_ligne(connexion, ligne):
+def _resume_ligne(ligne):
     """Complète une ligne de dépôt (dictionnaire) pour l'affichage : libellé de
     la position, nombre de fichiers, projet / lot / entreprise. Soumission libre
     pas encore transférée : référence et désignation saisies, « (document non prévu) »."""
     if ligne["position_id"]:
-        position = connexion.execute("SELECT pos, des FROM positions WHERE id=?",
-                                     (ligne["position_id"],)).fetchone()
-        ligne["libelle"] = _libelle_position(dict(position)) if position else "(position supprimée)"
+        position = donnees.un("positions", ligne["position_id"])
+        ligne["libelle"] = _libelle_position(position) if position else "(position supprimée)"
     else:
         libelle = _libelle_position({"pos": ligne.get("libre_pos"), "des": ligne.get("libre_des")})
         ligne["libelle"] = libelle + " (document non prévu)"
-    ligne["nb_fichiers"] = connexion.execute(
-        "SELECT COUNT(*) FROM depot_fichiers WHERE depot_ligne_id=?", (ligne["id"],)).fetchone()[0]
+    ligne["nb_fichiers"] = donnees.compter("depot_fichiers", {"depot_ligne_id": ligne["id"]})
     return ligne
 
 
@@ -4372,36 +3887,42 @@ def get_historique_envois(entreprise_id, lot_id):
     """Envois d'une entreprise sur un lot (portail, « Mes envois »), du plus
     récent au plus ancien : une entrée par ligne avec date_envoi, contact_nom,
     libelle, nb_fichiers, statut, date_traitement, motif_refus."""
-    connexion = conn()
     resultat = []
-    for ligne in connexion.execute(
-            """SELECT dl.*, d.date_envoi, d.contact_nom FROM depot_lignes dl
-               JOIN depots d ON d.id = dl.depot_id
-               WHERE d.entreprise_id=? AND d.lot_id=?
-               ORDER BY d.date_envoi DESC, dl.id""", (entreprise_id, lot_id)).fetchall():
-        resultat.append(_resume_ligne(connexion, dict(ligne)))
-    connexion.close()
+    depots = donnees.tous("depots", {"entreprise_id": entreprise_id, "lot_id": lot_id},
+                          tri=("date_envoi", "id"))
+    depots.reverse()
+    for depot in depots:
+        for ligne in donnees.tous("depot_lignes", {"depot_id": depot["id"]}, tri="id"):
+            ligne["date_envoi"] = depot["date_envoi"]
+            ligne["contact_nom"] = depot["contact_nom"]
+            resultat.append(_resume_ligne(ligne))
     return resultat
 
 
 def get_journal_depots(chefs=None, limite=15):
     """Derniers transferts et refus (page Dépôts reçus), du plus récent au plus
     ancien. chefs : liste de codes de chefs de projet, None = tous."""
-    connexion = conn()
+    lignes = donnees.tous("depot_lignes", {"statut": donnees.Dans([LIGNE_TRANSFEREE, LIGNE_REFUSEE])},
+                          tri=("date_traitement", "id"))
+    lignes.reverse()
     resultat = []
-    for ligne in connexion.execute(
-            """SELECT dl.*, d.date_envoi, d.contact_nom, d.projet, d.lot_id,
-                      e.nom AS entreprise, p.chef, l.lot_numero
-               FROM depot_lignes dl JOIN depots d ON d.id = dl.depot_id
-               JOIN projets p ON p.code = d.projet JOIN lots l ON l.id = d.lot_id
-               LEFT JOIN entreprises e ON e.id = d.entreprise_id
-               WHERE dl.statut IN (?, ?)
-               ORDER BY dl.date_traitement DESC, dl.id DESC""",
-            (LIGNE_TRANSFEREE, LIGNE_REFUSEE)).fetchall():
-        if chefs is not None and ligne["chef"] not in chefs:
+    for ligne in lignes:
+        depot = donnees.un("depots", ligne["depot_id"])
+        if depot is None:
             continue
-        resultat.append(_resume_ligne(connexion, dict(ligne)))
+        projet = get_projet(depot["projet"])
+        lot = get_lot(depot["lot_id"])
+        if projet is None or lot is None:
+            continue
+        if chefs is not None and projet["chef"] not in chefs:
+            continue
+        for champ in ("date_envoi", "contact_nom", "projet", "lot_id", "entreprise_id"):
+            ligne[champ] = depot[champ]
+        ligne["chef"] = projet["chef"]
+        ligne["lot_numero"] = lot["lot_numero"]
+        entreprise = donnees.un("entreprises", depot["entreprise_id"])
+        ligne["entreprise"] = entreprise["nom"] if entreprise else None
+        resultat.append(_resume_ligne(ligne))
         if len(resultat) >= limite:
             break
-    connexion.close()
     return resultat

@@ -23,13 +23,15 @@ def _date_heure(texte_iso):
 
 def nom_fichier(bordereau):
     """Nom de fichier d'un bordereau : VISA_<projet>_Lot<n>_N<numéro>."""
-    lot = bordereau["contenu"].get("lot", {})
+    lot = (bordereau.get("contenu") or {}).get("lot") or core.get_lot(bordereau["lot_id"]) or {}
     return f"VISA_{bordereau['projet']}_Lot{lot.get('lot_numero') or ''}_N{int(bordereau['numero']):02d}"
 
 
 def preparer_exports(bordereau):
     """Génère l'Excel (et le PDF si LibreOffice est présent) d'un bordereau et
     les garde en session pour les boutons de téléchargement."""
+    if "contenu" not in bordereau:
+        bordereau = core.get_bordereau(bordereau["id"])   # photo relue sur Bifrost
     with open(TEMPLATE_PATH, "rb") as gabarit:
         xlsx = core.export_bordereau(bordereau, gabarit.read())
     pdf, message = core.convertir_en_pdf(xlsx, nom_fichier(bordereau))
@@ -102,7 +104,7 @@ def registre(lot_id):
     for b in bordereaux:
         with st.container(border=True):
             h1, h2 = st.columns([3, 2], vertical_alignment="center")
-            nb = len(b["contenu"].get("positions", []))
+            nb = b["nb_positions"]
             h1.markdown(f"<div style='font-size:17px;font-weight:700'>{esc(b['libelle'])}</div>"
                         f"<div style='color:#5C5C5C;font-size:13px'>émis le {_date_heure(b['date'])} · "
                         f"{nb} position(s)</div>", unsafe_allow_html=True)
@@ -112,8 +114,9 @@ def registre(lot_id):
                                  width="stretch"):
                         preparer_exports(b)
                         st.rerun(scope="fragment")
-            with st.expander("Contenu visé"):
-                _contenu(b)
+            # La photo du bordereau n'est relue sur Bifrost qu'à la demande.
+            if st.toggle("Contenu visé", key=f"voir_{b['id']}"):
+                _contenu(core.get_bordereau(b["id"]))
             a1, a2, a3, a4 = st.columns([1.1, 1.2, 1.6, 1.2], vertical_alignment="bottom")
             nouveau = a1.number_input("Numéro", min_value=1, value=int(b["numero"]), step=1, key=f"num_{b['id']}")
             if a2.button("Renuméroter", key=f"ren_{b['id']}", disabled=nouveau == b["numero"],

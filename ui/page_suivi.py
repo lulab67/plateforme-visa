@@ -159,7 +159,7 @@ def _barre_actions(projet, proj_code, LOT, POS, signataire):
     if dernier:
         with st.container(border=True):
             c1, c2 = st.columns([2, 1.4], vertical_alignment="center")
-            nb = len(dernier["contenu"].get("positions", []))
+            nb = dernier["nb_positions"]
             c1.markdown(f"**{esc(dernier['libelle'])} émis** — {nb} position(s). "
                         "Retrouvez-le à tout moment dans « Bordereaux émis ».")
             with c2:
@@ -546,9 +546,17 @@ def _documents_pdf(i, p, POS, projet, LOT, ro):
                                         placeholder="Pièces concernées (sinon : toutes)")
             if fu[2].form_submit_button("Déposer", width="stretch", type="primary") and ups:
                 attjson = json.dumps(att_sel, ensure_ascii=False) if att_sel else None
+                refus = []
                 for up_f in ups:
                     res = core.save_fichier(projet, LOT, p, up_f.name, up_f.getvalue(), attendu=attjson)
+                    if not res["ok"]:
+                        refus.append(res["message"])
+                        continue
                     POS[i]["intitule"] = res["nom"]
+                if refus:
+                    for message in refus:
+                        st.error(message, icon=":material/error:")
+                    st.stop()
                 # Pièces rattachées (ou, à défaut, toutes celles pas encore reçues) : « À vérifier ».
                 core.marquer_a_verifier(POS[i], att_sel)
                 core.save_position(POS[i])
@@ -657,7 +665,9 @@ def afficher(ctx):
         st.toast(message, icon=":material/schedule:")
 
     projet = core.get_projet(proj_code)
-    signataire = core.interlocuteur(projet)
+    # Interlocuteur du bordereau : la personne connectée (compte Microsoft) ;
+    # en démo, le chef de projet du projet.
+    signataire = core.interlocuteur(projet, ctx.get("utilisateur"), ctx.get("utilisateur_nom"))
     POS = core.get_positions(proj_code, LOT["id"])
     # Un document non prévu (sans position) reste sur la page Dépôts reçus jusqu'au transfert.
     rappels = [r for r in core.get_rappels_sb(lot_id=LOT["id"]) if r["position_id"]]

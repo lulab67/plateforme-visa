@@ -1,6 +1,8 @@
 # ============================================================================
-#  ui/auth.py — connexion (login partagé défini dans config.yaml).
-#  Sera remplacé par la connexion Microsoft 365 à l'itération 1.
+#  ui/auth.py — connexion à la Plateforme visa interne.
+#  Production : connexion Microsoft obligatoire (ui/auth_sso.py, copié tel quel
+#  du skill outils-streamlit). Démos en ligne (secret demo_en_ligne = true) :
+#  login partagé défini dans les secrets ou config.yaml, données fictives.
 # ============================================================================
 
 import os
@@ -10,6 +12,7 @@ from yaml.loader import SafeLoader
 import streamlit_authenticator as stauth
 from ui.style import marque
 from ui.demo_en_ligne import lire_secret
+from ui.auth_sso import exiger_connexion
 
 HERE = os.path.dirname(os.path.dirname(__file__))
 # Libellés du formulaire de la bibliothèque de connexion (anglais par défaut).
@@ -24,6 +27,23 @@ def _config_connexion():
         return st.secrets.to_dict()
     with open(os.path.join(HERE, "config.yaml")) as f:
         return yaml.load(f, Loader=SafeLoader)
+
+
+def connecter():
+    """Arrête la page tant que personne n'est connecté. Renvoie (utilisateur, authenticator) :
+    utilisateur = adresse du compte Microsoft (production) ou None (démo) ;
+    authenticator = objet du login de démo (bouton de déconnexion), None en production,
+    où auth_sso place lui-même la déconnexion dans la barre latérale."""
+    if lire_secret("demo_en_ligne"):
+        return None, authentifier()
+    try:
+        st.secrets.to_dict()
+    except FileNotFoundError:
+        # Sans aucun fichier de secrets, auth_sso s'arrêterait sur une erreur technique.
+        st.error("Connexion Microsoft non configurée : aucun secret trouvé "
+                 "(sections [auth] et [acces], fournies par l'administrateur des outils).")
+        st.stop()
+    return exiger_connexion(), None
 
 
 def authentifier():

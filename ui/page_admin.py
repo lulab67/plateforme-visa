@@ -12,8 +12,10 @@ import pandas as pd
 import streamlit as st
 import core
 import demo
+import stockage
 from ui.style import entete, esc, sous_titre
 from ui.sidebar import demander_selection
+from ui.demo_en_ligne import lire_secret
 
 CIVILITES = ["M.", "Mme"]
 
@@ -23,6 +25,16 @@ RUBRIQUES = {"projets": ":material/folder: Projets",
              "entreprises": ":material/apartment: Entreprises",
              "chefs": ":material/person: Chefs de projet",
              "equipes": ":material/groups: Équipes"}
+# Rubrique réservée aux administrateurs ([acces] admins des secrets).
+RUBRIQUE_BASE = ("base", ":material/database: Place et archivage")
+
+
+def _est_admin(utilisateur):
+    """Administrateur des outils ? (jamais en démo : pas de compte Microsoft)."""
+    if not utilisateur:
+        return False
+    from ui.auth_sso import est_admin
+    return est_admin(utilisateur)
 
 
 def _selectionner(chef_nom=None, projet=None, lot_label=None):
@@ -107,7 +119,9 @@ def _onglet_projets(ctx):
         for projet_archive in archives:
             a1, a2 = st.columns([4, 1])
             a1.write(f"{projet_archive['code']} — {projet_archive['nom']}")
-            if a2.button("Restaurer", key=f"rest_{projet_archive['code']}", icon=":material/unarchive:"):
+            if projet_archive["archive_bifrost"]:
+                a2.caption("Contenu sur Bifrost")
+            elif a2.button("Restaurer", key=f"rest_{projet_archive['code']}", icon=":material/unarchive:"):
                 core.set_projet_archive(projet_archive["code"], 0); st.rerun()
 
 
@@ -298,8 +312,8 @@ def _choix_equipe(cle, team_id=None):
 
 def _onglet_chefs(ctx):
     sous_titre("Nouveau chef de projet")
-    st.caption("En attendant la connexion Microsoft 365, le chef de projet du projet est "
-               "l'interlocuteur écrit dans le bordereau et le signataire des relances.")
+    st.caption("L'interlocuteur écrit dans le bordereau est la personne connectée. Avec la même "
+               "adresse mail qu'ici, son nom et son téléphone viennent de cette fiche.")
     with st.form("nouveau_chef", clear_on_submit=True):
         c1, c2, c3, c4 = st.columns([2, 2, 1.4, 1.6])
         nom = c1.text_input("Prénom NOM *")
@@ -529,7 +543,9 @@ def afficher(ctx):
     if message:
         st.success(message, icon=":material/check_circle:")
 
-    if not ctx["chefs"]:
+    # La démo ne se charge que dans une démo (secret demo_en_ligne) : jamais dans
+    # la base de production, vide au départ.
+    if not ctx["chefs"] and lire_secret("demo_en_ligne"):
         with st.container(border=True):
             st.markdown("**Base vide.** Chargez un jeu d'exemple pour découvrir l'outil "
                         "(2 chefs de projet, 4 projets, documents déposés, relances et rappels).")
@@ -538,8 +554,12 @@ def afficher(ctx):
 
     # Rubriques en grands boutons (même style que les volets du Suivi) ; seule la
     # rubrique choisie est affichée.
+    rubriques = dict(RUBRIQUES)
+    admin = _est_admin(ctx.get("utilisateur"))
+    if admin:
+        rubriques[RUBRIQUE_BASE[0]] = RUBRIQUE_BASE[1]
     with st.container(key="volets_admin"):
-        rubrique = st.segmented_control("Rubrique", list(RUBRIQUES), format_func=lambda cle: RUBRIQUES[cle],
+        rubrique = st.segmented_control("Rubrique", list(rubriques), format_func=lambda cle: rubriques[cle],
                                         default="projets", required=True, key="rubrique_admin",
                                         label_visibility="collapsed", width="stretch") or "projets"
     if rubrique == "projets":
@@ -550,5 +570,91 @@ def afficher(ctx):
         _onglet_entreprises()
     elif rubrique == "chefs":
         _onglet_chefs(ctx)
+    elif rubrique == RUBRIQUE_BASE[0] and admin:
+        _onglet_base(ctx)
     else:
         _onglet_equipes(ctx)
+
+
+# ------------------------------------------------------- place et archivage
+
+def _mo(octets):
+    return f"{octets / (1024 * 1024):.1f}".replace(".", ",") + " Mo"
+
+
+def _onglet_base(ctx):
+    """Place occupée dans MongoDB (budget de 20 Mo) et archivage sur Bifrost.
+    Réservé aux administrateurs (vérifié encore ici, avant toute action)."""
+    if not _est_admin(ctx.get("utilisateur")):
+        st.error("Rubrique réservée aux administrateurs.")
+        return
+    place = core.place_occupee()
+    sous_titre("Place occupée")
+    with st.container(border=True):
+        if place["octets"] is None:
+            st.info("Le serveur MongoDB ne donne pas la taille de la base (commande refusée).",
+                    icon=":material/info:")
+        else:
+            part = place["part"]
+            if part < 0.65:
+                couleur = "#21c354"
+            elif part < 0.85:
+                couleur = "#e8a33d"
+            else:
+                couleur = "#ff4b4b"
+            pourcentage = f"{part * 100:.0f}"
+            st.markdown(f"<div style='font-size:22px;font-weight:700'>{_mo(place['octets'])} "
+                        f"<span style='font-size:14px;color:#5C5C5C;font-weight:400'>sur "
+                        f"{_mo(core.BUDGET_BASE)} ({pourcentage} %)</span></div>"
+                        f"<div style='background:#f0f0f0;border-radius:6px;height:10px;margin-top:6px'>"
+                        f"<div style='background:{couleur};width:{min(part, 1) * 100:.0f}%;height:10px;"
+                        f"border-radius:6px'></div></div>", unsafe_allow_html=True)
+        lignes = [{"Table": table, "Fiches": nombre} for table, nombre in place["par_table"].items() if nombre]
+        if lignes:
+            st.dataframe(lignes, hide_index=True, width="stretch")
+
+    client = stockage.client_nas()
+    if client is None:
+        st.info("Archivage indisponible : Bifrost n'est pas branché (démo ou secrets [synology] absents).",
+                icon=":material/info:")
+        return
+
+    sous_titre("Projets archivés depuis plus de 2 ans")
+    with st.container(border=True):
+        st.caption("Positions, documents, rappels, relances et dépôts partent dans une archive sur "
+                   "Bifrost. Restent dans la base : le projet, ses lots, ses bordereaux et le résumé "
+                   "de chaque visa émis. Les fichiers déposés ne bougent pas.")
+        candidats = core.projets_a_archiver()
+        if not candidats:
+            st.caption("Aucun projet à archiver.")
+        for projet in candidats:
+            a1, a2 = st.columns([4, 1.3], vertical_alignment="center")
+            a1.markdown(f"**{esc(projet['code'])}** — {esc(projet['nom'])} · archivé le "
+                        f"{dt.date.fromisoformat(projet['date_archive']).strftime('%d/%m/%Y')}",
+                        unsafe_allow_html=True)
+            if a2.button("Archiver sur Bifrost", key=f"arch_{projet['code']}", icon=":material/archive:",
+                         width="stretch"):
+                try:
+                    ok, resultat = core.archiver_projet(projet["code"], client)
+                except Exception as erreur:   # NAS injoignable, refus du serveur…
+                    st.error(f"Archivage impossible, rien n'a été retiré de la base : {erreur}")
+                else:
+                    if ok:
+                        st.session_state["admin_msg"] = f"{projet['code']} : {resultat} fiche(s) archivée(s) sur Bifrost."
+                        st.rerun()
+                    st.error(resultat)
+
+    sous_titre("Historique des modifications")
+    with st.container(border=True):
+        st.caption("L'historique « qui a modifié quoi » de plus d'un an part dans une archive sur Bifrost.")
+        if st.button("Archiver l'historique de plus d'un an", icon=":material/history:"):
+            try:
+                chemin = core.archiver_historique(client)
+            except Exception as erreur:
+                st.error(f"Archivage impossible, rien n'a été retiré de la base : {erreur}")
+            else:
+                if chemin:
+                    st.session_state["admin_msg"] = "Historique de plus d'un an archivé sur Bifrost."
+                else:
+                    st.session_state["admin_msg"] = "Aucune modification de plus d'un an à archiver."
+                st.rerun()

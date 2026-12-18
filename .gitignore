@@ -1,5 +1,8 @@
 visa.db
-.streamlit/secrets.toml
+fichiers/
 __pycache__/
-*.pyc
 .venv/
+*.pyc
+.streamlit/secrets.toml
+*.env
+.env

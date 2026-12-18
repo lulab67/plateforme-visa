@@ -13,11 +13,11 @@
 #  échéances (en retard / proches / dans les temps) restent parlantes.
 # ============================================================================
 
-import json
 import unicodedata
 import datetime as dt
 import calendrier
 import core
+import donnees
 
 
 def _il_y_a(jours):
@@ -113,40 +113,25 @@ def _deposer(projet_code, lot_id, position_id, nom_fichier, il_y_a_ouvres, deja_
         core.cloturer_rappel_sb(resultat["rappel_id"])
         # Clôture datée du visa de la position (et non du jour du chargement de la démo).
         if position.get("datevisa"):
-            connexion = core.conn()
-            connexion.execute("UPDATE rappels_sb SET date_cloture=? WHERE id=?",
-                              (position["datevisa"], resultat["rappel_id"]))
-            connexion.commit()
-            connexion.close()
+            donnees.changer("rappels_sb", resultat["rappel_id"], {"date_cloture": position["datevisa"]})
 
 
 def _relance(projet, lot_id, il_y_a, references):
     """Inscrit au journal une relance titulaire datée d'il y a N jours."""
-    connexion = core.conn()
-    connexion.execute(
-        """INSERT INTO relances(projet, lot_id, date, niveau, nb_positions, positions)
-           VALUES(?,?,?,?,?,?)""",
-        (projet, lot_id, _il_y_a(il_y_a), 1, len(references),
-         json.dumps(references, ensure_ascii=False)))
-    connexion.commit()
-    connexion.close()
+    core.log_relance(projet, lot_id, 1, references, date=_il_y_a(il_y_a))
 
 
 def _bordereau(projet_code, lot_id, il_y_a):
     """Émet un bordereau de visa du lot (numéro suivant), daté d'il y a N jours."""
-    bordereau = core.emettre_bordereau(core.get_projet(projet_code), core.get_lot(lot_id),
-                                       core.get_positions(projet_code, lot_id))
-    connexion = core.conn()
-    connexion.execute("UPDATE bordereaux SET date=? WHERE id=?",
-                      (_il_y_a(il_y_a) + "T10:00:00", bordereau["id"]))
+    core.emettre_bordereau(core.get_projet(projet_code), core.get_lot(lot_id),
+                           core.get_positions(projet_code, lot_id),
+                           date=_il_y_a(il_y_a) + "T10:00:00")
     # L'émission clôt les rappels de visa SB du lot ; la démo étant construite
     # dans le désordre, on rouvre ceux des dépôts postérieurs à ce bordereau.
-    connexion.execute(
-        """UPDATE rappels_sb SET cloture=0, date_cloture=NULL
-           WHERE lot_id=? AND date_cloture=? AND date_depot > ?""",
-        (lot_id, dt.date.today().isoformat(), _il_y_a(il_y_a)))
-    connexion.commit()
-    connexion.close()
+    for rappel in donnees.tous("rappels_sb", {"lot_id": lot_id, "cloture": 1,
+                                              "date_cloture": dt.date.today().isoformat()}):
+        if rappel["date_depot"] > _il_y_a(il_y_a):
+            donnees.changer("rappels_sb", rappel["id"], {"cloture": 0, "date_cloture": ""})
 
 
 def charger_demo():
@@ -314,11 +299,7 @@ def pdf_pages(titre, nb_pages):
 
 def _dater_envoi(depot_id, il_y_a_ouvres, heure):
     """Recule la date d'un envoi de démonstration (N jours ouvrés, à l'heure donnée)."""
-    connexion = core.conn()
-    connexion.execute("UPDATE depots SET date_envoi=? WHERE id=?",
-                      (_il_y_a_ouvres(il_y_a_ouvres) + "T" + heure, depot_id))
-    connexion.commit()
-    connexion.close()
+    donnees.changer("depots", depot_id, {"date_envoi": _il_y_a_ouvres(il_y_a_ouvres) + "T" + heure})
 
 
 # ----------------------------------------------------------------------------
@@ -342,14 +323,9 @@ def ajouter_historique_demo():
     """Ajoute l'historique de visas sur 12 mois aux projets de démo. Sans effet
     s'il est déjà là (un visa de plus de 4 mois sur un projet de démo) ou si
     les projets de démo n'existent pas. Renvoie le nombre de visas ajoutés."""
-    connexion = core.conn()
-    marques = ",".join("?" for _ in PROJETS_DEMO)
-    deja_la = connexion.execute(
-        f"SELECT 1 FROM rappels_sb WHERE cloture=1 AND projet IN ({marques}) AND date_depot < ?",
-        PROJETS_DEMO + (_il_y_a(120),)).fetchone()
-    connexion.close()
-    if deja_la:
-        return 0
+    for rappel in donnees.tous("rappels_sb", {"cloture": 1, "projet": donnees.Dans(PROJETS_DEMO)}):
+        if rappel["date_depot"] < _il_y_a(120):
+            return 0   # déjà là
 
     aujourd_hui = dt.date.today()
     lignes = []
@@ -372,16 +348,12 @@ def ajouter_historique_demo():
             delai_du_lot = int(lot.get("delai_visa_sb") or core.DELAI_VISA_SB)
             echeance = calendrier.ajouter_jours_ouvres(depot, delai_du_lot)
             fichier = f"FT_{reference}_ind{'ABC'[rang]}.pdf"
-            lignes.append((projet, lot["id"], position["id"], depot.isoformat(), echeance.isoformat(),
-                           json.dumps([fichier]), visa.isoformat()))
+            lignes.append({"projet": projet, "lot_id": lot["id"], "position_id": position["id"],
+                           "date_depot": depot.isoformat(), "echeance": echeance.isoformat(),
+                           "fichiers": [fichier], "cloture": 1, "date_cloture": visa.isoformat()})
 
-    connexion = core.conn()
     for ligne in lignes:
-        connexion.execute(
-            """INSERT INTO rappels_sb(projet, lot_id, position_id, date_depot, echeance, fichiers,
-                                      cloture, date_cloture) VALUES(?,?,?,?,?,?,1,?)""", ligne)
-    connexion.commit()
-    connexion.close()
+        donnees.ajouter("rappels_sb", ligne)
     return len(lignes)
 
 

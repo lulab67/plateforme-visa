@@ -108,6 +108,7 @@ def _choix_portefeuille(chefs, equipes):
 def barre_laterale(authenticator, app_version):
     """Construit la barre latérale et renvoie le contexte :
     {page, chefs, chef_nom, chef_code, proj_code, lot, portefeuille}.
+    authenticator : login de démo (bouton de déconnexion), None avec la connexion Microsoft.
     chef_code / chef_nom : le chef de projet choisi, ou (portefeuille
     « Équipe ») le chef du projet choisi."""
     chefs = core.get_chefs()
@@ -161,9 +162,11 @@ def barre_laterale(authenticator, app_version):
 
         st.divider()
         # Déconnexion et version sur une seule ligne : la barre reste courte.
+        # Connexion Microsoft : le bouton est déjà en haut de la barre (ui/auth_sso.py).
         gauche, droite = st.columns([1.7, 1], vertical_alignment="center")
-        with gauche:
-            authenticator.logout("Se déconnecter", location="main")
+        if authenticator is not None:
+            with gauche:
+                authenticator.logout("Se déconnecter", location="main")
         droite.markdown(f"<div class='sb-pied'>Version {app_version}</div>", unsafe_allow_html=True)
 
     return {"page": page, "chefs": chefs, "chef_nom": chef_nom, "chef_code": chef_code,

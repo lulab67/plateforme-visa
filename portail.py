@@ -9,15 +9,21 @@
 
 import streamlit as st
 import core
+import donnees
 from ui.style import appliquer_css
-from ui import demo_en_ligne, page_portail
+from ui.erreurs import messages_clairs
+from ui import base_mongo, demo_en_ligne, stockage_nas, page_portail
 
-PORTAIL_VERSION = "1.7"
+PORTAIL_VERSION = "1.8"
 st.set_page_config(page_title=f"{core.NOM_PORTAIL} — Solares Bauen", page_icon=":material/upload_file:",
                    layout="wide", initial_sidebar_state="expanded")
-core.init_db()
 appliquer_css()
+stockage_nas.preparer()      # fichiers sur Bifrost (sauf démos en ligne)
+base_mongo.preparer("portail")   # données dans MongoDB (en mémoire pour les démos)
+base_mongo.initialiser()     # trames système (une fois par démarrage)
 demo_en_ligne.preparer()
 
 entreprise = page_portail.connexion()      # arrête la page tant que l'entreprise n'est pas connectée
-page_portail.afficher(entreprise, PORTAIL_VERSION)
+donnees.definir_auteur(f"entreprise:{entreprise['id']}")   # auteur des modifications
+with messages_clairs():
+    page_portail.afficher(entreprise, PORTAIL_VERSION)

@@ -44,8 +44,9 @@ runOnSave = true
 enableStaticServing = true
 
 [client]
-# Pas de détail technique affiché en cas d'erreur (Community Cloud n'a pas d'options de lancement).
-showErrorDetails = "type"
+# Les utilisateurs ne voient jamais le détail d'une erreur (chemins, extraits de secrets) ;
+# le détail reste dans les journaux de l'appli sur Streamlit Cloud.
+showErrorDetails = "none"
 
 [browser]
 # Pas de statistiques d'usage envoyées à Streamlit (données de projets clients).

@@ -7,7 +7,7 @@
 # ============================================================================
 
 import streamlit as st
-import core
+import db_mongo
 import demo
 
 
@@ -22,7 +22,7 @@ def lire_secret(nom):
 
 
 @st.cache_resource
-def charger_une_seule_fois(chemin_base):
+def charger_une_seule_fois(nom_base):
     """Une seule fois par démarrage et par base : si plusieurs exécutions arrivent en même
     temps, les autres attendent la fin du chargement. Sans effet si la base est déjà remplie."""
     return demo.charger_demo()
@@ -32,4 +32,5 @@ def preparer():
     """À appeler après core.init_db() : charge la démo si besoin."""
     if not lire_secret("demo_en_ligne"):
         return
-    charger_une_seule_fois(core.DB_PATH)
+    # Une base en mémoire par démarrage : son identité sert de clé au cache.
+    charger_une_seule_fois(id(db_mongo.collection().database))
